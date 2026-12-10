@@ -113,6 +113,35 @@ static void find_banners(AXUIElementRef e, int depth, CGRect *uni, int *count, i
 // 알림 센터가 창을 새로 만들었음 (배너가 처음 뜰 때 화면 전체 창이 생김)
 static void ax_cb(AXObserverRef obs, AXUIElementRef el, CFStringRef note, void *ctx);
 
+// Perch: 화면 + 메뉴 막대 줄 + 고른 구석에 앉은 알림 알약
+// 아이콘에서 알림 배너가 지금 고른 구석에 있음 (메뉴에서 바꾸면 아이콘도 바뀜). 잠시 끄기면 배너가 흐림
+static NSImage *perch_icon(int corner, BOOL paused) {   // Corner 값: 0 오른쪽 위, 1 왼쪽 위, 2 왼쪽 아래, 3 오른쪽 아래, 4 가운데 위
+    const CGFloat W = 22, H = 18;
+    NSImage *img = [NSImage imageWithSize:NSMakeSize(W, H) flipped:NO drawingHandler:^BOOL(NSRect r) {
+        [NSColor.blackColor set];
+        NSRect s = NSMakeRect(1, 1.5, W - 2, H - 3);
+        NSBezierPath *frame = [NSBezierPath bezierPathWithRoundedRect:s xRadius:3.5 yRadius:3.5];
+        frame.lineWidth = 1.5; [frame stroke];
+        [[NSColor.blackColor colorWithAlphaComponent:0.45] set];   // 메뉴 막대
+        [[NSBezierPath bezierPathWithRect:NSMakeRect(s.origin.x + 2.5, NSMaxY(s) - 3.0, s.size.width - 5, 1.1)] fill];
+        [[NSColor.blackColor colorWithAlphaComponent:paused ? 0.35 : 1] set];
+        CGFloat pw = 10.5, ph = 4.8, m = 2.4;
+        CGFloat x = corner == 1 || corner == 2 ? NSMinX(s) + m : corner == 4 ? NSMidX(s) - pw / 2 : NSMaxX(s) - m - pw;
+        CGFloat y = corner == 2 || corner == 3 ? NSMinY(s) + m : NSMaxY(s) - 4.2 - ph;
+        [[NSBezierPath bezierPathWithRoundedRect:NSMakeRect(x, y, pw, ph) xRadius:1.8 yRadius:1.8] fill];
+        // 알림 모양: 왼쪽에 앱 아이콘 네모, 오른쪽에 글자 줄 두 개 (뚫음)
+        [NSGraphicsContext.currentContext setCompositingOperation:NSCompositingOperationClear];
+        CGFloat q = ph - 2.2;
+        [[NSBezierPath bezierPathWithRoundedRect:NSMakeRect(x + 1.1, y + 1.1, q, q) xRadius:0.7 yRadius:0.7] fill];
+        [[NSBezierPath bezierPathWithRect:NSMakeRect(x + 1.1 + q + 1.0, y + ph - 2.0, pw - q - 3.4, 0.8)] fill];
+        [[NSBezierPath bezierPathWithRect:NSMakeRect(x + 1.1 + q + 1.0, y + 1.2, (pw - q - 3.4) * 0.7, 0.8)] fill];
+        [NSGraphicsContext.currentContext setCompositingOperation:NSCompositingOperationSourceOver];
+        return YES;
+    }];
+    img.template = YES; img.accessibilityDescription = @"Perch";
+    return img;
+}
+
 // ───────────── 앱 ─────────────
 @interface App : NSObject <NSApplicationDelegate, NSMenuDelegate>
 @property (strong) NSStatusItem *item;
@@ -140,9 +169,7 @@ static void ax_cb(AXObserverRef obs, AXUIElementRef el, CFStringRef note, void *
 - (void)applicationDidFinishLaunching:(NSNotification *)n {
     [NSUserDefaults.standardUserDefaults registerDefaults:@{ kCorner: @(CornerTopLeft), kMargin: @16, kPaused: @NO, kDebug: @NO, @"autoUpdate": @YES }];
     self.item = [NSStatusBar.systemStatusBar statusItemWithLength:NSVariableStatusItemLength];
-    NSImage *img = [NSImage imageWithSystemSymbolName:@"bell.badge" accessibilityDescription:@"Perch"];
-    [img setTemplate:YES];
-    self.item.button.image = img;
+    [self updateIcon];
     [self buildMenu];
     LOG(@"Perch %@ 시작", [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"]);
     updater_start(autoUpdateOn);   // 새 버전이 있으면 패치 내용 창으로 물어봄 (허락받고 받아서 설치)
@@ -405,8 +432,12 @@ static void ax_cb(AXObserverRef obs, AXUIElementRef el, CFStringRef note, void *
     self.mAutoUpdate.state = autoUpdateOn() ? NSControlStateValueOn : NSControlStateValueOff;
     self.mLogin.state = SMAppService.mainAppService.status == SMAppServiceStatusEnabled ? NSControlStateValueOn : NSControlStateValueOff;
 }
-- (void)setCorner:(NSMenuItem *)it { [NSUserDefaults.standardUserDefaults setInteger:it.tag forKey:kCorner]; [self restore:@"위치 바꿈"]; }
-- (void)togglePause:(NSMenuItem *)it { NSUserDefaults *d = NSUserDefaults.standardUserDefaults; [d setBool:![d boolForKey:kPaused] forKey:kPaused]; }
+- (void)updateIcon {
+    NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
+    self.item.button.image = perch_icon((int)[d integerForKey:kCorner], [d boolForKey:kPaused]);
+}
+- (void)setCorner:(NSMenuItem *)it { [NSUserDefaults.standardUserDefaults setInteger:it.tag forKey:kCorner]; [self restore:@"위치 바꿈"]; [self updateIcon]; }
+- (void)togglePause:(NSMenuItem *)it { NSUserDefaults *d = NSUserDefaults.standardUserDefaults; [d setBool:![d boolForKey:kPaused] forKey:kPaused]; [self updateIcon]; }
 - (void)toggleDebug:(NSMenuItem *)it { NSUserDefaults *d = NSUserDefaults.standardUserDefaults; [d setBool:![d boolForKey:kDebug] forKey:kDebug]; }
 - (void)toggleLogin:(NSMenuItem *)it {
     SMAppService *svc = SMAppService.mainAppService; NSError *err = nil;
