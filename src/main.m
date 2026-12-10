@@ -11,7 +11,7 @@
 #import <ServiceManagement/ServiceManagement.h>
 
 typedef NS_ENUM(NSInteger, Corner) { CornerTopRight = 0, CornerTopLeft, CornerBottomLeft, CornerBottomRight, CornerTopCenter };
-static NSString *const kCorner = @"corner", *const kMargin = @"margin", *const kPaused = @"paused", *const kDebug = @"debug", *const kExitVertical = @"exitVertical";
+static NSString *const kCorner = @"corner", *const kMargin = @"margin", *const kPaused = @"paused", *const kDebug = @"debug";
 
 static double now_s(void) { return (double)clock_gettime_nsec_np(CLOCK_MONOTONIC) / 1e9; }
 static void LOG(NSString *fmt, ...) NS_FORMAT_FUNCTION(1, 2);
@@ -116,7 +116,7 @@ static void ax_cb(AXObserverRef obs, AXUIElementRef el, CFStringRef note, void *
 @property (strong) NSStatusItem *item;
 @property (strong) NSMenu *menu;
 @property (strong) NSMutableArray<NSMenuItem *> *cornerItems;
-@property (strong) NSMenuItem *mPause, *mLogin, *mStatus, *mDebug, *mExit;
+@property (strong) NSMenuItem *mPause, *mLogin, *mStatus, *mDebug;
 @property (strong) NSTimer *timer;
 @property pid_t ncPid;
 @property AXUIElementRef ncApp;          // 알림 센터 앱 (손쉬운 사용)
@@ -131,13 +131,12 @@ static void ax_cb(AXObserverRef obs, AXUIElementRef el, CFStringRef note, void *
 @property BOOL settledOnce; @property BOOL learnedThis; @property CGRect dbgLast;
 @property AXUIElementRef bannerEl;       // 지금 보고 있는 배너 (새 배너가 오면 바뀜)
 @property double bannerH;                // 그 배너 높이 (같은 묶음에 내용만 바뀌어도 새 배너로 보려고)              // 이번 배너가 제자리에 멈춘 적 있음
-@property BOOL exiting; @property double exitStart, exitY0, exitDX, exitDY, exitMid;   // 사라질 때 그 구석 쪽으로 빼기
 @property double minW;                                    // 이번에 본 배너 폭 중 가장 작은 것 (마우스를 올리면 조금 커짐)
 @end
 
 @implementation App
 - (void)applicationDidFinishLaunching:(NSNotification *)n {
-    [NSUserDefaults.standardUserDefaults registerDefaults:@{ kCorner: @(CornerTopLeft), kMargin: @16, kPaused: @NO, kDebug: @NO, kExitVertical: @YES }];
+    [NSUserDefaults.standardUserDefaults registerDefaults:@{ kCorner: @(CornerTopLeft), kMargin: @16, kPaused: @NO, kDebug: @NO }];
     self.item = [NSStatusBar.systemStatusBar statusItemWithLength:NSVariableStatusItemLength];
     NSImage *img = [NSImage imageWithSystemSymbolName:@"bell.badge" accessibilityDescription:@"Perch"];
     [img setTemplate:YES];
@@ -154,7 +153,16 @@ static void ax_cb(AXObserverRef obs, AXUIElementRef el, CFStringRef note, void *
     self.timer.tolerance = 0.02;
     [NSRunLoop.mainRunLoop addTimer:self.timer forMode:NSRunLoopCommonModes];
     [NSWorkspace.sharedWorkspace.notificationCenter addObserver:self selector:@selector(appsChanged:) name:NSWorkspaceDidLaunchApplicationNotification object:nil];
+    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(screensChanged:) name:NSApplicationDidChangeScreenParametersNotification object:nil];
     [NSWorkspace.sharedWorkspace.notificationCenter addObserver:self selector:@selector(appsChanged:) name:NSWorkspaceDidTerminateApplicationNotification object:nil];
+}
+// 해상도·모니터가 바뀌면 알림 센터 창 크기도 바뀜 → 옮겨 둔 걸 되돌리고 새로 찾음 (자리 계산은 매번 지금 화면 크기로 함)
+- (void)screensChanged:(NSNotification *)n {
+    NSRect f = NSScreen.screens.firstObject.frame;
+    LOG(@"화면 바뀜 → %.0fx%.0f, 알림 센터 창 다시 찾음", f.size.width, f.size.height);
+    [self restore:@"화면 바뀜"];
+    [self forget];
+    self.lastFind = 0; self.learnedThis = NO; self.stableSince = 0;
 }
 - (void)applicationWillTerminate:(NSNotification *)n { [self restore:@"앱 종료"]; }
 - (void)appsChanged:(NSNotification *)n {
@@ -248,46 +256,6 @@ static void ax_cb(AXObserverRef obs, AXUIElementRef el, CFStringRef note, void *
     }
     return t;
 }
-// 사라질 때: macOS 는 배너를 오른쪽으로 빼는데, 창을 그만큼 왼쪽으로 따라 밀어서 옆으로는 안 움직이게 하고,
-// 대신 고른 구석 쪽으로 0.22초 동안 밀어서 화면 밖으로 빠지게 함: 왼쪽 구석 → 왼쪽, 가운데 위 → 위.
-// 오른쪽 구석은 macOS 가 원래 오른쪽으로 빼니까 손대지 않음
-- (void)startExit:(CGRect)cur banner:(CGRect)b {
-    Corner c = (Corner)[NSUserDefaults.standardUserDefaults integerForKey:kCorner];
-    if (c == CornerTopRight || c == CornerBottomRight) return;
-    self.exiting = YES; self.exitStart = now_s(); self.exitY0 = cur.origin.y;
-    self.exitMid = cur.origin.x + [NSUserDefaults.standardUserDefaults doubleForKey:@"finalMidX"];   // 제자리일 때 배너 가운데 (화면 x)
-    double w = self.minW > 0 ? self.minW : b.size.width;
-    self.exitDX = 0; self.exitDY = 0;
-    if (c == CornerTopCenter) self.exitDY = -(CGRectGetMaxY(b) + 8);
-    else self.exitDX = -(self.exitMid + w / 2 + 8);           // 왼쪽 위·왼쪽 아래
-    if (debugOn()) LOG(@"배너가 빠지기 시작 → %@로 뺌", c == CornerTopCenter ? @"위" : @"왼쪽");
-    [self exitStep];
-}
-- (void)exitStep {
-    if (!self.exiting) return;
-    double p = (now_s() - self.exitStart) / 0.22;
-    CGRect cur, uni = CGRectZero; int count = 0, others = 0; AXUIElementRef first = NULL;
-    if (!self.ncWin || !ax_frame(self.ncWin, &cur)) { self.exiting = NO; [self forget]; return; }
-    find_banners(self.ncWin, 0, &uni, &count, &others, &first);
-    BOOL other = first && !(self.bannerEl && CFEqual(first, self.bannerEl));
-    if (first) CFRelease(first);
-    if (other || (count && p > 1.6)) {                        // 새 배너가 옴(또는 오래 걸림) → 빼기 그만두고 제자리로 (원래 자리로 돌리지 않음)
-        self.exiting = NO;
-        if (debugOn()) LOG(@"빼는 중에 %@ → 빼기 그만두고 제자리로", other ? @"새 배너가 옴" : @"배너가 안 빠짐");
-        [self tick];
-        return;
-    }
-    if (!count) {                                             // 다 빠졌음 → 원래 자리로
-        self.exiting = NO; self.settledOnce = NO; self.learnedThis = NO; self.stableSince = 0;
-        [self restore:@"빼기 끝"];
-        return;
-    }
-    double e = p >= 1 ? 1 : 1 - (1 - p) * (1 - p) * (1 - p);  // 빨리 시작해서 천천히 끝남
-    double relX = CGRectGetMidX(uni) - cur.origin.x;
-    CGPoint o = CGPointMake(self.exitMid + self.exitDX * e - relX, self.exitY0 + self.exitDY * e);
-    [self setWindowOrigin:o];
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{ [self exitStep]; });
-}
 - (void)windowCreated {
     if (self.ncWin) { CFRelease(self.ncWin); self.ncWin = NULL; }   // 새 창 → 다시 찾음
     self.fastUntil = now_s() + 0.6;
@@ -296,7 +264,7 @@ static void ax_cb(AXObserverRef obs, AXUIElementRef el, CFStringRef note, void *
     [self fastTick];
 }
 - (void)fastTick {
-    if (self.moved && !self.exiting) self.fastUntil = MAX(self.fastUntil, now_s() + 0.05);   // 옮겨 둔 동안은 계속 촘촘히
+    if (self.moved) self.fastUntil = MAX(self.fastUntil, now_s() + 0.05);   // 옮겨 둔 동안은 계속 촘촘히
     if (now_s() > self.fastUntil) return;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 8 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{ [self tick]; [self fastTick]; });
 }
@@ -328,7 +296,6 @@ static void ax_cb(AXObserverRef obs, AXUIElementRef el, CFStringRef note, void *
             others ? @" — " : @"", others ? [gOtherDesc componentsJoinedByString:@" | "] : @"");
         lastC = count; lastO = others;
     }
-    if (self.exiting) return;                                 // 빼는 중에는 exitStep 이 맡음
     if (!count) {
         self.settledOnce = NO; self.learnedThis = NO; self.stableSince = 0;
         if (self.bannerEl) { CFRelease(self.bannerEl); self.bannerEl = NULL; }
@@ -348,26 +315,31 @@ static void ax_cb(AXObserverRef obs, AXUIElementRef el, CFStringRef note, void *
     self.lastRelX = relX;
     BOOL stable = now_s() - self.stableSince > 0.15;          // 0.15초 넘게 그대로면 멈춘 것 (촘촘히 볼 땐 한 프레임 안에서 같은 값이 여러 번 나와서 횟수로는 못 셈)
     NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
-    double finalRel = [d doubleForKey:@"finalMidX"];
+    double w0 = uni.size.width;
+    // 배너가 멈추는 자리는 창 오른쪽 끝에서 배너 가운데까지 거리로 기억함 (해상도를 바꾸면 창 폭이 바뀌어서, 왼쪽 기준 값은 틀어짐)
+    double fromRight = [d doubleForKey:@"finalFromRight"];
+    double finalRel = fromRight > 0 ? cur.size.width - fromRight : 0;
+    // 예전에 잘못 배운 값은 버림. 배너가 하나일 때만 봄 (여러 개면 uni 가 둘을 합친 크기라 폭이 커서 멀쩡한 값도 버렸음)
+    if (count == 1 && finalRel > 0 && (finalRel + w0 / 2 > cur.size.width - 8 || finalRel - w0 / 2 < cur.size.width / 2)) {
+        LOG(@"잘못 배운 자리(%.0f) 버림", finalRel); [d removeObjectForKey:@"finalFromRight"]; finalRel = 0;
+    }
     if (stable) self.settledOnce = YES;
     double finalRelY = [d doubleForKey:@"finalRelY"];
-    // 사라지기 시작: 제자리에 멈췄던 배너가 다시 오른쪽으로 움직이면 macOS 가 빼는 중 → 우리가 위(아래)로 뺌
-    if (self.moved && self.settledOnce && count == 1 && finalRel > 0 && relX > finalRel + 3 && [d boolForKey:kExitVertical]) {
-        [self startExit:cur banner:uni];
-        return;
-    }
     // 멈춘 자리는 배너마다 처음 멈췄을 때 한 번만 배움. 마우스를 올리면 배너가 살짝 들뜨면서(위·옆으로 3~4px) 그 자리로
     // 다시 배우고 창을 또 옮겨서 왔다 갔다 했음 (로그: 2289 ↔ 2292)
-    if (stable && !self.learnedThis && !self.exiting) {
+    // 배너가 창(화면) 안에 다 들어와 있을 때만 배움. 알림이 떠 있는 동안 새 알림이 오면 새 배너가 화면 오른쪽 밖(가운데 x=2668,
+    // 오른쪽 끝 2840 > 창 폭 2560)에서 0.2초쯤 멈춰 있다가 들어오는데, 그걸 멈춘 자리로 잘못 배워서 그 뒤 배너가 다 왼쪽으로 치우쳤음
+    BOOL inside = relX + w0 / 2 <= cur.size.width - 8 && relX - w0 / 2 >= cur.size.width / 2;
+    if (stable && !self.learnedThis && inside && count == 1) {
         self.learnedThis = YES;
-        if (fabs(relX - finalRel) >= 0.5) { [d setDouble:relX forKey:@"finalMidX"]; finalRel = relX; LOG(@"배너가 멈추는 자리 배움: 창 안 가운데 x=%.0f", relX); }
+        if (fabs(relX - finalRel) >= 0.5) { [d setDouble:cur.size.width - relX forKey:@"finalFromRight"]; finalRel = relX; LOG(@"배너가 멈추는 자리 배움: 창 오른쪽 끝에서 %.0f", cur.size.width - relX); }
         if (fabs(relY - [d doubleForKey:@"finalRelY"]) >= 0.5) [d setDouble:relY forKey:@"finalRelY"];
     }
     if (debugOn() && self.moved && (fabs(uni.origin.x - self.dbgLast.origin.x) > 1 || fabs(uni.origin.y - self.dbgLast.origin.y) > 1)) {
         LOG(@"  배너 (%.0f,%.0f %.0fx%.0f) 창 안 가운데 x=%.0f", uni.origin.x, uni.origin.y, uni.size.width, uni.size.height, relX);
     }
     self.dbgLast = uni;
-    if (finalRel <= 0) finalRel = cur.size.width - 268;      // 처음엔 잰 값(2560 폭에서 가운데 2292)으로 짐작
+    if (finalRel <= 0) finalRel = cur.size.width - 268;      // 처음엔 잰 값(오른쪽 끝에서 268)으로 짐작
     double w = self.minW;
     // y 도 멈춘 자리 기준 (배너가 들어올 때 y 도 조금 움직여서 그걸 따라가면 떨림 — 로그: 42→43→45 를 따라 옮김)
     CGRect settled = CGRectMake(cur.origin.x + finalRel - w / 2, finalRelY > 0 ? cur.origin.y + finalRelY : uni.origin.y, w, uni.size.height);
@@ -399,14 +371,19 @@ static void ax_cb(AXObserverRef obs, AXUIElementRef el, CFStringRef note, void *
     NSArray *order = @[ @(CornerTopLeft), @(CornerTopCenter), @(CornerTopRight), @(CornerBottomLeft), @(CornerBottomRight) ];
     for (NSNumber *c in order) [self.cornerItems addObject:[self add:m title:names[c.integerValue] action:@selector(setCorner:) tag:c.integerValue]];
     [m addItem:NSMenuItem.separatorItem];
-    self.mExit = [self add:m title:@"사라질 때 그 구석 쪽으로 빼기" action:@selector(toggleExit:) tag:0];
-    [m addItem:NSMenuItem.separatorItem];
     self.mPause = [self add:m title:@"잠시 끄기" action:@selector(togglePause:) tag:0];
     self.mLogin = [self add:m title:@"로그인 시 자동 실행" action:@selector(toggleLogin:) tag:0];
-    self.mDebug = [self add:m title:@"자세한 기록 남기기" action:@selector(toggleDebug:) tag:0];
     [self add:m title:@"테스트 알림 보내기" action:@selector(testNotification:) tag:0];
-    [self add:m title:@"테스트 알림 2번 (사라질 때쯤 또)" action:@selector(testNotification2:) tag:0];
-    [self add:m title:@"기록 열기" action:@selector(openLog:) tag:0];
+    // 디버그 (테스트용) 하위 메뉴
+    NSMenu *dm = [NSMenu new]; dm.autoenablesItems = NO;
+    [self add:dm title:@"연속 알림 2개 (0.25초 간격)" action:@selector(testBurst:) tag:2];
+    [self add:dm title:@"연속 알림 3개 (0.25초 간격)" action:@selector(testBurst:) tag:3];
+    [self add:dm title:@"알림 2번 (사라질 때쯤 또)" action:@selector(testNotification2:) tag:0];
+    [dm addItem:NSMenuItem.separatorItem];
+    self.mDebug = [self add:dm title:@"자세한 기록 남기기" action:@selector(toggleDebug:) tag:0];
+    [self add:dm title:@"기록 열기" action:@selector(openLog:) tag:0];
+    NSMenuItem *dItem = [[NSMenuItem alloc] initWithTitle:@"디버그" action:nil keyEquivalent:@""];
+    dItem.submenu = dm; [m addItem:dItem];
     [m addItem:NSMenuItem.separatorItem];
     [self add:m title:@"종료" action:@selector(quit:) tag:0];
     self.menu = m; self.item.menu = m;
@@ -419,12 +396,10 @@ static void ax_cb(AXObserverRef obs, AXUIElementRef el, CFStringRef note, void *
     for (NSMenuItem *it in self.cornerItems) it.state = it.tag == [d integerForKey:kCorner] ? NSControlStateValueOn : NSControlStateValueOff;
     self.mPause.state = [d boolForKey:kPaused] ? NSControlStateValueOn : NSControlStateValueOff;
     self.mDebug.state = [d boolForKey:kDebug] ? NSControlStateValueOn : NSControlStateValueOff;
-    self.mExit.state = [d boolForKey:kExitVertical] ? NSControlStateValueOn : NSControlStateValueOff;
     self.mLogin.state = SMAppService.mainAppService.status == SMAppServiceStatusEnabled ? NSControlStateValueOn : NSControlStateValueOff;
 }
 - (void)setCorner:(NSMenuItem *)it { [NSUserDefaults.standardUserDefaults setInteger:it.tag forKey:kCorner]; [self restore:@"위치 바꿈"]; }
 - (void)togglePause:(NSMenuItem *)it { NSUserDefaults *d = NSUserDefaults.standardUserDefaults; [d setBool:![d boolForKey:kPaused] forKey:kPaused]; }
-- (void)toggleExit:(NSMenuItem *)it { NSUserDefaults *d = NSUserDefaults.standardUserDefaults; [d setBool:![d boolForKey:kExitVertical] forKey:kExitVertical]; }
 - (void)toggleDebug:(NSMenuItem *)it { NSUserDefaults *d = NSUserDefaults.standardUserDefaults; [d setBool:![d boolForKey:kDebug] forKey:kDebug]; }
 - (void)toggleLogin:(NSMenuItem *)it {
     SMAppService *svc = SMAppService.mainAppService; NSError *err = nil;
@@ -436,6 +411,13 @@ static void ax_cb(AXObserverRef obs, AXUIElementRef el, CFStringRef note, void *
     NSTask *t = [NSTask new]; t.launchPath = @"/usr/bin/osascript";
     t.arguments = @[ @"-e", [NSString stringWithFormat:@"display notification \"%@\" with title \"Perch 테스트\"", body] ];
     [t launch];
+}
+// 연속 알림: tag 개수만큼 0.25초 간격 → 떠 있는 동안 새 알림이 줄줄이 오는 경우 확인용
+- (void)testBurst:(NSMenuItem *)it {
+    for (NSInteger i = 0; i < it.tag; i++)
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(i * 0.25 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            [self sendTest:[NSString stringWithFormat:@"연속 알림 %ld/%ld", (long)i + 1, (long)it.tag]];
+        });
 }
 - (void)testNotification:(NSMenuItem *)it { [self sendTest:@"이 알림이 고른 자리에 뜨면 됨"]; }
 // 첫 배너가 빠지기 시작할 때쯤(뜨고 약 3.5초) 두 번째를 보냄 → 빠지는 중에 새 알림이 오는 경우 확인용
