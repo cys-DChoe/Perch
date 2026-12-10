@@ -9,6 +9,7 @@
 #import <Cocoa/Cocoa.h>
 #import <ApplicationServices/ApplicationServices.h>
 #import <ServiceManagement/ServiceManagement.h>
+#import "update.h"
 
 typedef NS_ENUM(NSInteger, Corner) { CornerTopRight = 0, CornerTopLeft, CornerBottomLeft, CornerBottomRight, CornerTopCenter };
 static NSString *const kCorner = @"corner", *const kMargin = @"margin", *const kPaused = @"paused", *const kDebug = @"debug";
@@ -20,6 +21,7 @@ static void LOG(NSString *fmt, ...) {
     NSDateFormatter *df = [NSDateFormatter new]; df.dateFormat = @"MM-dd HH:mm:ss.SSS";
     fprintf(stderr, "%s %s\n", [df stringFromDate:NSDate.date].UTF8String, s.UTF8String);
 }
+static BOOL autoUpdateOn(void) { return [NSUserDefaults.standardUserDefaults boolForKey:@"autoUpdate"]; }   // 기본 켜짐
 static BOOL debugOn(void) { return [NSUserDefaults.standardUserDefaults boolForKey:kDebug]; }
 
 // ───────────── 알림 센터 손쉬운 사용 정보 ─────────────
@@ -116,7 +118,7 @@ static void ax_cb(AXObserverRef obs, AXUIElementRef el, CFStringRef note, void *
 @property (strong) NSStatusItem *item;
 @property (strong) NSMenu *menu;
 @property (strong) NSMutableArray<NSMenuItem *> *cornerItems;
-@property (strong) NSMenuItem *mPause, *mLogin, *mStatus, *mDebug;
+@property (strong) NSMenuItem *mPause, *mLogin, *mStatus, *mDebug, *mAutoUpdate;
 @property (strong) NSTimer *timer;
 @property pid_t ncPid;
 @property AXUIElementRef ncApp;          // 알림 센터 앱 (손쉬운 사용)
@@ -136,13 +138,14 @@ static void ax_cb(AXObserverRef obs, AXUIElementRef el, CFStringRef note, void *
 
 @implementation App
 - (void)applicationDidFinishLaunching:(NSNotification *)n {
-    [NSUserDefaults.standardUserDefaults registerDefaults:@{ kCorner: @(CornerTopLeft), kMargin: @16, kPaused: @NO, kDebug: @NO }];
+    [NSUserDefaults.standardUserDefaults registerDefaults:@{ kCorner: @(CornerTopLeft), kMargin: @16, kPaused: @NO, kDebug: @NO, @"autoUpdate": @YES }];
     self.item = [NSStatusBar.systemStatusBar statusItemWithLength:NSVariableStatusItemLength];
     NSImage *img = [NSImage imageWithSystemSymbolName:@"bell.badge" accessibilityDescription:@"Perch"];
     [img setTemplate:YES];
     self.item.button.image = img;
     [self buildMenu];
     LOG(@"Perch %@ 시작", [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"]);
+    updater_start(autoUpdateOn);   // 새 버전이 있으면 패치 내용 창으로 물어봄 (허락받고 받아서 설치)
     if (!AXIsProcessTrusted()) {
         NSDictionary *opt = @{ (__bridge NSString *)kAXTrustedCheckOptionPrompt: @YES };
         AXIsProcessTrustedWithOptions((__bridge CFDictionaryRef)opt);
@@ -385,6 +388,9 @@ static void ax_cb(AXObserverRef obs, AXUIElementRef el, CFStringRef note, void *
     NSMenuItem *dItem = [[NSMenuItem alloc] initWithTitle:@"디버그" action:nil keyEquivalent:@""];
     dItem.submenu = dm; [m addItem:dItem];
     [m addItem:NSMenuItem.separatorItem];
+    self.mAutoUpdate = [self add:m title:@"업데이트 자동 확인" action:@selector(toggleAutoUpdate:) tag:0];
+    [self add:m title:@"업데이트 확인…" action:@selector(checkUpdate:) tag:0];
+    [m addItem:NSMenuItem.separatorItem];
     [self add:m title:@"종료" action:@selector(quit:) tag:0];
     self.menu = m; self.item.menu = m;
 }
@@ -396,6 +402,7 @@ static void ax_cb(AXObserverRef obs, AXUIElementRef el, CFStringRef note, void *
     for (NSMenuItem *it in self.cornerItems) it.state = it.tag == [d integerForKey:kCorner] ? NSControlStateValueOn : NSControlStateValueOff;
     self.mPause.state = [d boolForKey:kPaused] ? NSControlStateValueOn : NSControlStateValueOff;
     self.mDebug.state = [d boolForKey:kDebug] ? NSControlStateValueOn : NSControlStateValueOff;
+    self.mAutoUpdate.state = autoUpdateOn() ? NSControlStateValueOn : NSControlStateValueOff;
     self.mLogin.state = SMAppService.mainAppService.status == SMAppServiceStatusEnabled ? NSControlStateValueOn : NSControlStateValueOff;
 }
 - (void)setCorner:(NSMenuItem *)it { [NSUserDefaults.standardUserDefaults setInteger:it.tag forKey:kCorner]; [self restore:@"위치 바꿈"]; }
@@ -428,6 +435,8 @@ static void ax_cb(AXObserverRef obs, AXUIElementRef el, CFStringRef note, void *
 - (void)openLog:(NSMenuItem *)it {
     [NSWorkspace.sharedWorkspace openURL:[NSURL fileURLWithPath:[NSHomeDirectory() stringByAppendingPathComponent:@"Library/Logs/Perch.log"]]];
 }
+- (void)toggleAutoUpdate:(NSMenuItem *)it { NSUserDefaults *d = NSUserDefaults.standardUserDefaults; [d setBool:![d boolForKey:@"autoUpdate"] forKey:@"autoUpdate"]; }
+- (void)checkUpdate:(NSMenuItem *)it { updater_check_now(); }
 - (void)quit:(NSMenuItem *)it { [NSApp terminate:nil]; }
 @end
 
@@ -439,6 +448,7 @@ int main(void) {
     @autoreleasepool {
         NSString *log = [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Logs/Perch.log"];
         freopen(log.fileSystemRepresentation, "a", stderr); setvbuf(stderr, NULL, _IOLBF, 0);
+        updater_after_update();   // 업데이트로 켜졌으면 예전 앱이 꺼지길 기다리고 작업 폴더를 지움
         NSApplication *app = NSApplication.sharedApplication;
         app.activationPolicy = NSApplicationActivationPolicyAccessory;
         static App *delegate; delegate = [App new]; app.delegate = delegate;
