@@ -330,7 +330,9 @@ static NSImage *perch_icon(int corner, BOOL paused) {   // Corner 값: 0 오른�
         lastC = count; lastO = others;
     }
     if (!count) {
-        self.panelOpen = NO;
+        // 알림 센터 패널이 열린 채로 새 알림이 오면 목록이 잠깐 비었다가(배너 0개, 패널 버튼만) 새로 그려짐.
+        // 그때 패널 표시를 풀어 버려서 새 알림을 가운데로 옮겼음 → 패널 것(버튼·글자)이 남아 있으면 패널 표시 유지
+        if (!others) self.panelOpen = NO;
         self.settledOnce = NO; self.learnedThis = NO; self.stableSince = 0;
         if (self.bannerEl) { CFRelease(self.bannerEl); self.bannerEl = NULL; }
         [self restore:@"배너 없음"]; return;
