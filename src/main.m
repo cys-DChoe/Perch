@@ -161,6 +161,7 @@ static NSImage *perch_icon(int corner, BOOL paused) {   // Corner 값: 0 오른�
 @property double stableSince;             // 배너 x 가 안 바뀐 지 (멈춘 자리 배우기)
 @property BOOL settledOnce; @property BOOL learnedThis; @property CGRect dbgLast;
 @property AXUIElementRef bannerEl;       // 지금 보고 있는 배너 (새 배너가 오면 바뀜)
+@property BOOL panelOpen;                // 알림 센터 패널이 열려 있음 (알림이 다 사라질 때까지 유지)
 @property double bannerH;                // 그 배너 높이 (같은 묶음에 내용만 바뀌어도 새 배너로 보려고)              // 이번 배너가 제자리에 멈춘 적 있음
 @property double minW;                                    // 이번에 본 배너 폭 중 가장 작은 것 (마우스를 올리면 조금 커짐)
 @end
@@ -200,6 +201,7 @@ static NSImage *perch_icon(int corner, BOOL paused) {   // Corner 값: 0 오른�
     if ([a.bundleIdentifier isEqualToString:@"com.apple.notificationcenterui"]) { [self forget]; LOG(@"알림 센터가 다시 켜짐 → 새로 찾음"); }
 }
 - (void)forget {
+    self.panelOpen = NO;                                      // 창이 없어지면(패널을 닫으면) 패널 표시도 풀림
     if (self.ncWin) { CFRelease(self.ncWin); self.ncWin = NULL; }
     if (self.observer) {
         CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(self.observer), kCFRunLoopDefaultMode);
@@ -288,6 +290,7 @@ static NSImage *perch_icon(int corner, BOOL paused) {   // Corner 값: 0 오른�
 }
 - (void)windowCreated {
     if (self.ncWin) { CFRelease(self.ncWin); self.ncWin = NULL; }   // 새 창 → 다시 찾음
+    self.panelOpen = NO;
     self.fastUntil = now_s() + 0.6;
     if (debugOn()) LOG(@"알림 센터 창 생김 → 0.6초 동안 촘촘히 봄");
     [self tick];
@@ -327,11 +330,16 @@ static NSImage *perch_icon(int corner, BOOL paused) {   // Corner 값: 0 오른�
         lastC = count; lastO = others;
     }
     if (!count) {
+        self.panelOpen = NO;
         self.settledOnce = NO; self.learnedThis = NO; self.stableSince = 0;
         if (self.bannerEl) { CFRelease(self.bannerEl); self.bannerEl = NULL; }
         [self restore:@"배너 없음"]; return;
     }
-    if (others) {                                             // 알림 센터 패널이 열려 있음 → 원래 자리에서 보이게
+    // 알림 센터 패널(시계를 눌러 여는 전체 알림 목록)이 열려 있는지. 목록의 알림도 배너와 같은 모양이라,
+    // 배너 바깥 글자·버튼(others)만 보면 목록이 다 그려지기 전 한순간 0 이 돼서 패널을 통째로 옮겨 버렸음 (오른쪽이 어색하게 잘려 보임).
+    // → 배너가 4개 넘거나 세로로 400px 넘게 쌓였어도 패널로 보고, 한 번 패널로 보면 알림이 다 사라질 때까지 안 옮김
+    if (others || count > 3 || uni.size.height > 400) self.panelOpen = YES;
+    if (self.panelOpen) {                                     // 알림 센터 패널이 열려 있음 → 원래 자리에서 보이게
         if (self.moved || debugOn()) { static double last; if (now_s() - last > 2) { last = now_s(); LOG(@"알림 센터가 열려 있음 (배너 %d개, 다른 것 %d개) → 안 옮김", count, others); } }
         [self restore:@"알림 센터 열림"];
         return;
