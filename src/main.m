@@ -157,6 +157,7 @@ static NSImage *perch_icon(int corner, BOOL paused) {   // Corner 값: 0 오른�
 @property double lastFind;
 @property AXObserverRef observer;        // 알림 센터가 창을 만들면 바로 알려 줌
 @property double fastUntil;              // 이때까지는 촘촘히(8ms) 봄
+@property double createdAt;              // 알림 센터 창이 새로 생긴 때
 @property double lastRelX;                               // 배너가 다 들어와 멈춘 자리 배우기 (배너 가운데 x, 창 기준)
 @property double stableSince;             // 배너 x 가 안 바뀐 지 (멈춘 자리 배우기)
 @property BOOL settledOnce; @property BOOL learnedThis; @property CGRect dbgLast;
@@ -239,6 +240,7 @@ static NSImage *perch_icon(int corner, BOOL paused) {   // Corner 값: 0 오른�
             CGRect r;
             if (ax_frame(w, &r) && r.size.width > 400) {
                 self.ncWin = (AXUIElementRef)CFRetain(w); self.home = r.origin;
+                self.createdAt = now_s();                 // 창이 생겼다는 알림보다 먼저 찾을 때도 있음 → 여기서도 첫 이동을 늦춤
                 LOG(@"알림 센터 창 찾음: (%.0f,%.0f %.0fx%.0f)", r.origin.x, r.origin.y, r.size.width, r.size.height);
             }
         }
@@ -292,6 +294,7 @@ static NSImage *perch_icon(int corner, BOOL paused) {   // Corner 값: 0 오른�
     if (self.ncWin) { CFRelease(self.ncWin); self.ncWin = NULL; }   // 새 창 → 다시 찾음
     self.panelOpen = NO;
     self.fastUntil = now_s() + 0.6;
+    self.createdAt = now_s();
     if (debugOn()) LOG(@"알림 센터 창 생김 → 0.6초 동안 촘촘히 봄");
     [self tick];
     [self fastTick];
@@ -340,12 +343,18 @@ static NSImage *perch_icon(int corner, BOOL paused) {   // Corner 값: 0 오른�
     // 알림 센터 패널(시계를 눌러 여는 전체 알림 목록)이 열려 있는지. 목록의 알림도 배너와 같은 모양이라,
     // 배너 바깥 글자·버튼(others)만 보면 목록이 다 그려지기 전 한순간 0 이 돼서 패널을 통째로 옮겨 버렸음 (오른쪽이 어색하게 잘려 보임).
     // → 배너가 4개 넘거나 세로로 400px 넘게 쌓였어도 패널로 보고, 한 번 패널로 보면 알림이 다 사라질 때까지 안 옮김
-    if (others || count > 3 || uni.size.height > 400) self.panelOpen = YES;
+    // 메뉴바로 패널을 열 때 알림 3개 묶음 바로 아래 '위젯 편집' 버튼이 배너 근처(40px 안)라 others 로 안 잡혀서 배너 3개로 보고 옮겼음.
+    // 진짜 배너는 많아야 2개(새 배너가 들어오며 옛 배너와 겹칠 때)라 3개부터 패널로 봄
+    if (others || count >= 3 || uni.size.height > 400) self.panelOpen = YES;
     if (self.panelOpen) {                                     // 알림 센터 패널이 열려 있음 → 원래 자리에서 보이게
         if (self.moved || debugOn()) { static double last; if (now_s() - last > 2) { last = now_s(); LOG(@"알림 센터가 열려 있음 (배너 %d개, 다른 것 %d개) → 안 옮김", count, others); } }
         [self restore:@"알림 센터 열림"];
         return;
     }
+    // 패널이 열린 채 새 알림이 오면 알림 센터 창이 새로 생기는데, 패널 버튼·글자는 60~110ms 뒤에야 그려짐.
+    // 그 사이엔 배너 하나만 보여서 가운데로 옮겼다가, 패널이 보이면 되돌려서 갔다가 돌아오는 것처럼 보였음
+    // → 창이 생기고 0.12초는 안 옮기고 패널이 그려지는지 먼저 봄 (새 배너는 그동안 아직 화면 오른쪽 밖에 있음)
+    if (!self.moved && now_s() - self.createdAt < 0.12) return;
     // 배너는 오른쪽에서 미끄러져 들어와서, 지금 위치를 따라 옮기면 들어오는 동안 계속 따라가며 떨림(로그: 0.5초에 5번).
     // → 배너가 다 들어와 멈추는 자리(창 안에서의 x, 'relX')를 배워 두고, 처음부터 그 자리 기준으로 창을 한 번만 옮김
     // 마우스를 올리면 배너가 가운데 기준으로 조금 커져서(344→350) 왼쪽 끝 x 로 배우면 왔다 갔다 함 → 가운데 x 로 배우고, 폭은 가장 작은 것으로
