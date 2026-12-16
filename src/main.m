@@ -49,7 +49,7 @@ static BOOL ax_frame(AXUIElementRef e, CGRect *r) {
 // 배너 안쪽은 안 봄. 배너 바깥의 버튼·글자는 others 로 따로 모았다가, 배너 근처(마우스를 올리면 생기는 닫기 버튼 등)가 아닌 것만 셈.
 // 알림 센터를 열면(시계 누름) "알림 센터" 제목, 앱 이름, 간략히 보기 버튼 등이 배너와 떨어진 곳에 생김 → 그땐 옮기면 안 됨
 static NSMutableArray<NSString *> *gOtherDesc;           // debug: 배너 바깥에서 센 것들
-typedef struct { CGRect uni; int count; CGRect ban[16]; AXUIElementRef el; CGRect oth[32]; int nOth; } Scan;   // el: 첫 배너 (retain 됨)
+typedef struct { CGRect uni; int count; CGRect ban[16]; AXUIElementRef el; CGRect oth[32]; int nOth; BOOL panelMark; } Scan;   // el: 첫 배너 (retain 됨)
 static void add_banner(Scan *sc, CGRect r, AXUIElementRef el) {
     if (r.size.width <= 0 || r.size.height <= 0) return;
     CGPoint c = CGPointMake(CGRectGetMidX(r), CGRectGetMidY(r));
@@ -86,6 +86,9 @@ static void scan(AXUIElementRef e, int depth, Scan *sc) {
             if (banner_of_title(e, &r, &bel)) { add_banner(sc, r, bel); CFRelease(bel); return; }
         }
         if (sc->nOth < 32) sc->oth[sc->nOth++] = fr;
+        // 패널에만 있는 것: '알림 센터' 제목, '위젯 편집' 버튼, '모두 지우기' 버튼
+        if (ax_str_is(e, kAXRoleAttribute, @"AXHeading") || ax_str_is(e, CFSTR("AXIdentifier"), @"widget-editor-button") ||
+            ax_str_is(e, kAXDescriptionAttribute, @"모두 지우기") || ax_str_is(e, kAXDescriptionAttribute, @"Clear All")) sc->panelMark = YES;
         if (gOtherDesc && gOtherDesc.count < 8) {
             CFTypeRef r = ax_get(e, kAXRoleAttribute), idn = ax_get(e, CFSTR("AXIdentifier")), d = ax_get(e, kAXDescriptionAttribute);
             [gOtherDesc addObject:[NSString stringWithFormat:@"%@ id=%@ desc=%@ (%.0f,%.0f %.0fx%.0f)", r, idn, d, fr.origin.x, fr.origin.y, fr.size.width, fr.size.height]];
@@ -105,10 +108,11 @@ static int far_others(Scan *sc) {
     return n;
 }
 // first: 첫 배너 (부르는 쪽이 CFRelease). 같은 배너인지 보는 데 씀
+static BOOL gPanelMark;   // 마지막으로 훑은 창에 패널 표시(제목·위젯 편집·모두 지우기)가 있었음
 static void find_banners(AXUIElementRef e, int depth, CGRect *uni, int *count, int *others, AXUIElementRef *first) {
     Scan sc; memset(&sc, 0, sizeof sc);
     scan(e, depth, &sc);
-    *uni = sc.uni; *count = sc.count; *others = far_others(&sc);
+    *uni = sc.uni; *count = sc.count; *others = far_others(&sc); gPanelMark = sc.panelMark;
     if (first) *first = sc.el; else if (sc.el) CFRelease(sc.el);
 }
 
@@ -504,7 +508,9 @@ static BOOL clock_at(CGPoint p, CGRect *out) {
     // 메뉴바로 패널을 열 때 알림 3개 묶음 바로 아래 '위젯 편집' 버튼이 배너 근처(40px 안)라 others 로 안 잡혀서 배너 3개로 보고 옮겼음.
     // 진짜 배너는 많아야 2개(새 배너가 들어오며 옛 배너와 겹칠 때)라 3개부터 패널로 봄
     // 배너 하나는 높아도 170px 안팎. 그보다 훨씬 큰 한 덩어리(256px 등)는 패널 목록
-    if (others || count >= 3 || uni.size.height > 400 || (count == 1 && uni.size.height > 220)) self.panelOpen = YES;
+    // 배너 바깥 글자(others)만으로 보면, 알림이 떠 있는 동안 새 알림이 들어올 때 새 알림 글자가 잠깐 배너로 안 잡혀서 패널로 잘못 봤음.
+    // 디스크 추출 경고처럼 안 사라지는 알림이 있으면 그 뒤로 계속 안 옮겼음 → 패널에만 있는 것(제목·위젯 편집·모두 지우기)을 봄
+    if (gPanelMark || count >= 3 || uni.size.height > 400 || (count == 1 && uni.size.height > 220)) self.panelOpen = YES;
     if (self.panelOpen) {                                     // 알림 센터 패널이 열려 있음 → 원래 자리에서 보이게
         if (self.moved || debugOn()) { static double last; if (now_s() - last > 2) { last = now_s(); LOG(@"알림 센터가 열려 있음 (배너 %d개, 다른 것 %d개) → 안 옮김", count, others); } }
         [self restore:@"알림 센터 열림"];
