@@ -10,6 +10,7 @@
 #import <ApplicationServices/ApplicationServices.h>
 #import <ServiceManagement/ServiceManagement.h>
 #import "update.h"
+#import "overlay.h"
 
 typedef NS_ENUM(NSInteger, Corner) { CornerTopRight = 0, CornerTopLeft, CornerBottomLeft, CornerBottomRight, CornerTopCenter };
 static NSString *const kCorner = @"corner", *const kMargin = @"margin", *const kPaused = @"paused", *const kDebug = @"debug";
@@ -22,6 +23,7 @@ static void LOG(NSString *fmt, ...) {
     fprintf(stderr, "%s %s\n", [df stringFromDate:NSDate.date].UTF8String, s.UTF8String);
 }
 static BOOL autoUpdateOn(void) { return [NSUserDefaults.standardUserDefaults boolForKey:@"autoUpdate"]; }   // 기본 켜짐
+static BOOL overlayOn(void) { return [NSUserDefaults.standardUserDefaults boolForKey:@"overlayBeta"]; }   // 베타: Perch 가 직접 그린 알림
 static BOOL debugOn(void) { return [NSUserDefaults.standardUserDefaults boolForKey:kDebug]; }
 
 // ───────────── 알림 센터 손쉬운 사용 정보 ─────────────
@@ -162,6 +164,16 @@ static NSImage *perch_icon(int corner, BOOL paused) {   // Corner 값: 0 오른�
 @property double stableSince;             // 배너 x 가 안 바뀐 지 (멈춘 자리 배우기)
 @property BOOL settledOnce; @property BOOL learnedThis; @property CGRect dbgLast;
 @property AXUIElementRef bannerEl;       // 지금 보고 있는 배너 (새 배너가 오면 바뀜)
+@property BOOL hiddenOff;                // 시계를 눌러서 배너를 화면 밖으로 치워 둔 상태
+@property BOOL clockOpen;                // 시계를 눌러 패널을 연 상태 (알림이 다 없어지거나 창이 없어질 때까지 안 옮김)
+@property double clockAt;                // 그때
+@property BOOL slidHold;                 // 미끄러뜨려 옮긴 배너는 사라질 때까지 더 안 옮김 (배운 자리와 실제 자리가 달라 또 튀지 않게)
+@property (strong) NSMenuItem *mBeta; @property (strong) NSMutableArray<NSMenuItem *> *scaleItems;
+@property double emptySince;             // 베타: 배너가 없어진 때 (진짜 알림이 빠지는 동안은 화면 밖에 둠)
+@property NSInteger animGen;             // 미끄러뜨리기 순번 (되돌리면 남은 걸음은 버림)
+@property BOOL stayHome;                 // 시계로 패널을 열었던 동안 떠 있던 알림은 다 사라질 때까지 원래 자리(오른쪽)에 둠
+@property BOOL reshow;                   // 패널을 닫으면 macOS 가 남은 알림을 오른쪽에서 다시 들여보냄 → 그 첫 배너를 기다림
+@property double closeUntil;             // 시계로 패널을 닫은 뒤 이때까지는 안 옮김 (닫히는 동안 패널 조각이 배너처럼 보임)
 @property BOOL panelOpen;                // 알림 센터 패널이 열려 있음 (알림이 다 사라질 때까지 유지)
 @property double bannerH;                // 그 배너 높이 (같은 묶음에 내용만 바뀌어도 새 배너로 보려고)              // 이번 배너가 제자리에 멈춘 적 있음
 @property double minW;                                    // 이번에 본 배너 폭 중 가장 작은 것 (마우스를 올리면 조금 커짐)
@@ -169,7 +181,8 @@ static NSImage *perch_icon(int corner, BOOL paused) {   // Corner 값: 0 오른�
 
 @implementation App
 - (void)applicationDidFinishLaunching:(NSNotification *)n {
-    [NSUserDefaults.standardUserDefaults registerDefaults:@{ kCorner: @(CornerTopLeft), kMargin: @16, kPaused: @NO, kDebug: @NO, @"autoUpdate": @YES }];
+    [NSUserDefaults.standardUserDefaults registerDefaults:@{ kCorner: @(CornerTopLeft), kMargin: @16, kPaused: @NO, kDebug: @NO, @"autoUpdate": @YES, @"overlayBeta": @NO, @"overlayScale": @1.25 }];
+    PerchOverlay.shared.scale = [NSUserDefaults.standardUserDefaults doubleForKey:@"overlayScale"];
     self.item = [NSStatusBar.systemStatusBar statusItemWithLength:NSVariableStatusItemLength];
     [self updateIcon];
     [self buildMenu];
@@ -184,6 +197,10 @@ static NSImage *perch_icon(int corner, BOOL paused) {   // Corner 값: 0 오른�
     self.timer = [NSTimer scheduledTimerWithTimeInterval:0.1 target:self selector:@selector(tick) userInfo:nil repeats:YES];
     self.timer.tolerance = 0.02;
     [NSRunLoop.mainRunLoop addTimer:self.timer forMode:NSRunLoopCommonModes];
+    // 배너를 옮겨 둔 채 메뉴 막대 시계를 눌러 알림 센터 패널을 열면, 패널이 옮겨 둔 창 안에서 그려져서 가운데로 잠깐 보였음
+    // (알아차리는 건 패널 글자·버튼이 손쉬운 사용에 잡힌 뒤라 늦음) → 시계를 누르는 순간 미리 원래 자리로 돌림
+    [NSEvent addGlobalMonitorForEventsMatchingMask:NSEventMaskLeftMouseDown handler:^(NSEvent *e) { [self menuBarClicked:e]; }];
+    [self findClock];
     [NSWorkspace.sharedWorkspace.notificationCenter addObserver:self selector:@selector(appsChanged:) name:NSWorkspaceDidLaunchApplicationNotification object:nil];
     [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(screensChanged:) name:NSApplicationDidChangeScreenParametersNotification object:nil];
     [NSWorkspace.sharedWorkspace.notificationCenter addObserver:self selector:@selector(appsChanged:) name:NSWorkspaceDidTerminateApplicationNotification object:nil];
@@ -194,7 +211,73 @@ static NSImage *perch_icon(int corner, BOOL paused) {   // Corner 값: 0 오른�
     LOG(@"화면 바뀜 → %.0fx%.0f, 알림 센터 창 다시 찾음", f.size.width, f.size.height);
     [self restore:@"화면 바뀜"];
     [self forget];
+    [self findClock];
     self.lastFind = 0; self.learnedThis = NO; self.stableSince = 0;
+}
+// 메뉴 막대 시계 자리 (화면 왼쪽 위 기준). 누를 때마다 손쉬운 사용으로 물어보면 늦어서(0.4초 늦게 알아챈 적 있음 — 그새 배너가
+// 가운데에서 오른쪽으로 빠지는 게 보였음) 자리를 미리 알아 두고, 누르면 바로 비교함
+static CGRect gClock;
+static AXUIElementRef sys_el(void) { static AXUIElementRef sys; if (!sys) { sys = AXUIElementCreateSystemWide(); AXUIElementSetMessagingTimeout(sys, 0.2); } return sys; }
+// 그 점에 있는 게 시계면 자리를 돌려줌
+static BOOL clock_at(CGPoint p, CGRect *out) {
+    AXUIElementRef el = NULL;
+    if (AXUIElementCopyElementAtPosition(sys_el(), p.x, p.y, &el) != kAXErrorSuccess || !el) return NO;
+    CFTypeRef ident = NULL;
+    AXUIElementCopyAttributeValue(el, kAXIdentifierAttribute, &ident);
+    BOOL clock = ident && CFGetTypeID(ident) == CFStringGetTypeID() && [(__bridge NSString *)ident isEqualToString:@"com.apple.menuextra.clock"];
+    if (ident) CFRelease(ident);
+    CGRect r = CGRectZero;
+    if (clock && !ax_frame(el, &r)) clock = NO;
+    CFRelease(el);
+    if (clock && out) *out = r;
+    return clock;
+}
+// 시계는 메뉴 막대 맨 오른쪽 → 오른쪽 끝부터 훑어서 찾음 (뒤에서)
+- (void)findClock {
+    NSScreen *main = NSScreen.screens.firstObject; if (!main) return;
+    double W = NSWidth(main.frame), y = 10;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        CGRect r;
+        for (double x = W - 20; x > W - 500; x -= 20) if (clock_at(CGPointMake(x, y), &r)) {
+            dispatch_async(dispatch_get_main_queue(), ^{ gClock = r; if (debugOn()) LOG(@"메뉴 막대 시계 자리 (%.0f,%.0f %.0fx%.0f)", r.origin.x, r.origin.y, r.size.width, r.size.height); });
+            return;
+        }
+    });
+}
+- (void)clockClicked:(NSString *)how {
+    [PerchOverlay.shared hideAll:NO];
+    if (self.clockOpen || self.panelOpen) {                   // 패널이 열려 있으면 이 클릭은 닫는 것
+        self.clockOpen = NO; self.closeUntil = now_s() + 0.8; self.clockAt = now_s(); self.reshow = YES;
+        if (debugOn()) LOG(@"메뉴 막대 시계 누름 (%@) → 패널 닫음, 0.8초 안 옮김", how);
+        return;
+    }
+    self.clockOpen = YES; self.clockAt = now_s(); self.stayHome = YES;
+    if (debugOn()) LOG(@"메뉴 막대 시계 누름 (%@) → 패널 열림으로 봄", how);
+    // 원래 자리로 바로 돌리면 가운데 배너가 오른쪽 위로 순간이동한 뒤 빠져서 왔다 갔다 하는 것처럼 보였음
+    // → 배너를 화면 오른쪽 밖으로 치워 두고, 잠깐 뒤(tick) 원래 자리로 돌림. 그새 배너는 빠지고 패널이 그려짐
+    if (self.moved && self.ncWin) {
+        CGRect cur;
+        double W = NSWidth(NSScreen.screens.firstObject.frame);
+        [self setWindowOrigin:CGPointMake(self.home.x + W + 100, self.home.y)];
+        if (self.ncWin) { self.hiddenOff = YES; if (debugOn() && ax_frame(self.ncWin, &cur)) LOG(@"배너를 화면 밖으로 치움 → 창 (%.0f,%.0f)", cur.origin.x, cur.origin.y); }
+    }
+}
+- (void)menuBarClicked:(NSEvent *)e {
+    NSPoint loc = NSEvent.mouseLocation;
+    NSScreen *main = NSScreen.screens.firstObject, *scr = nil;
+    for (NSScreen *s in NSScreen.screens) if (NSPointInRect(loc, s.frame)) scr = s;
+    if (!main || !scr) return;
+    double bar = MAX(NSMaxY(scr.frame) - NSMaxY(scr.visibleFrame), 24) + 4;   // 메뉴 막대 높이 (노치 화면은 더 큼)
+    if (loc.y < NSMaxY(scr.frame) - bar) return;                              // 메뉴 막대 클릭만
+    CGPoint p = CGPointMake(loc.x, NSHeight(main.frame) - loc.y);
+    double late = NSProcessInfo.processInfo.systemUptime - e.timestamp;
+    if (CGRectContainsPoint(CGRectInset(gClock, -2, -4), p)) { [self clockClicked:[NSString stringWithFormat:@"%.0fms 늦게 받음", late * 1000]]; return; }
+    // 아는 자리가 아니면 뒤에서 물어봄 (시계 글자 폭이 바뀌었거나 아직 못 찾았을 때)
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
+        CGRect r;
+        if (!clock_at(p, &r)) return;
+        dispatch_async(dispatch_get_main_queue(), ^{ gClock = r; [self clockClicked:@"물어봐서 앎"]; });
+    });
 }
 - (void)applicationWillTerminate:(NSNotification *)n { [self restore:@"앱 종료"]; }
 - (void)appsChanged:(NSNotification *)n {
@@ -203,6 +286,7 @@ static NSImage *perch_icon(int corner, BOOL paused) {   // Corner 값: 0 오른�
 }
 - (void)forget {
     self.panelOpen = NO;                                      // 창이 없어지면(패널을 닫으면) 패널 표시도 풀림
+    if (now_s() - self.clockAt > 1.0) { self.clockOpen = NO; self.stayHome = NO; }   // 시계를 막 눌렀으면 패널이 새 창으로 열리는 중이라 유지
     if (self.ncWin) { CFRelease(self.ncWin); self.ncWin = NULL; }
     if (self.observer) {
         CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(self.observer), kCFRunLoopDefaultMode);
@@ -239,7 +323,10 @@ static NSImage *perch_icon(int corner, BOOL paused) {   // Corner 값: 0 오른�
         if (ax_str_is(w, kAXSubroleAttribute, @"AXSystemDialog") || ax_str_is(w, kAXTitleAttribute, @"Notification Center")) {
             CGRect r;
             if (ax_frame(w, &r) && r.size.width > 400) {
-                self.ncWin = (AXUIElementRef)CFRetain(w); self.home = r.origin;
+                self.ncWin = (AXUIElementRef)CFRetain(w);
+                // 옮겨 둔 채 '창 생김' 알림이 늦게 와서 다시 찾은 거면 지금 자리는 옮긴 자리 → 원래 자리를 덮어쓰지 않음
+                // (덮어썼더니 원래 자리가 가운데로 기억돼서, 시계로 연 패널이 가운데로 열렸음)
+                if (!self.moved) self.home = r.origin;
                 self.createdAt = now_s();                 // 창이 생겼다는 알림보다 먼저 찾을 때도 있음 → 여기서도 첫 이동을 늦춤
                 LOG(@"알림 센터 창 찾음: (%.0f,%.0f %.0fx%.0f)", r.origin.x, r.origin.y, r.size.width, r.size.height);
             }
@@ -254,10 +341,52 @@ static NSImage *perch_icon(int corner, BOOL paused) {   // Corner 값: 0 오른�
     CFRelease(v);
     if (err != kAXErrorSuccess) { LOG(@"창 옮기기 실패 (%d) → 다시 찾음", err); [self forget]; }
 }
+// 베타: 진짜 알림 창은 화면 오른쪽 밖으로 치우고, Perch 가 같은 내용을 고른 자리에 직접 그림 (Fade, 크기 조절)
+- (void)betaShow:(CGRect)cur uni:(CGRect)uni {
+    if (!self.moved) self.home = cur.origin;
+    double W = NSWidth(NSScreen.screens.firstObject.frame);
+    CGPoint off = CGPointMake(self.home.x + W + 100, self.home.y);
+    if (fabs(cur.origin.x - off.x) > 1 || fabs(cur.origin.y - off.y) > 1) {
+        [self setWindowOrigin:off];
+        if (!self.ncWin) return;
+        self.moved = YES;
+    }
+    static double last; if (now_s() - last < 0.04) return; last = now_s();
+    NSArray<PerchAlert *> *alerts = perch_read_alerts(self.ncWin);
+    if (!alerts.count) return;
+    // 진짜 알림이 원래 자리에 있었다면 어디였는지 (y 는 배운 자리, 없으면 지금 y)
+    CGRect nat = CGRectOffset(uni, self.home.x - cur.origin.x, self.home.y - cur.origin.y);
+    double finalRelY = [NSUserDefaults.standardUserDefaults doubleForKey:@"finalRelY"];
+    if (finalRelY > 0) nat.origin.y = self.home.y + finalRelY;
+    NSSize one = PerchOverlay.shared.sizeForOne;
+    CGRect t = [self targetFor:CGRectMake(CGRectGetMaxX(nat) - one.width, nat.origin.y, one.width, one.height)];
+    Corner c = (Corner)[NSUserDefaults.standardUserDefaults integerForKey:kCorner];
+    BOOL right = c == CornerBottomRight, up = c == CornerBottomLeft || c == CornerBottomRight;
+    CGPoint o = CGPointMake(right ? CGRectGetMaxX(t) : t.origin.x, up ? CGRectGetMaxY(t) : t.origin.y);
+    [PerchOverlay.shared sync:alerts at:o rightAligned:right bottomUp:up];
+}
+// 창을 0.25초 동안 부드럽게 옮김 (처음 빠르고 끝에 느려지게)
+- (void)slideBy:(CGPoint)d from:(CGPoint)p0 {
+    if (fabs(d.x) < 1 && fabs(d.y) < 1) return;
+    if (!self.moved) self.home = p0;
+    self.moved = YES; self.slidHold = YES;
+    NSInteger gen = ++self.animGen;
+    const int steps = 15;
+    for (int i = 1; i <= steps; i++) {
+        double k = (double)i / steps, e = 1 - pow(1 - k, 3);
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(i * 16.7 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+            if (gen != self.animGen || !self.ncWin) return;
+            [self setWindowOrigin:CGPointMake(p0.x + d.x * e, p0.y + d.y * e)];
+        });
+    }
+    if (debugOn()) LOG(@"패널 닫은 뒤 남은 배너 → 가운데로 미끄러뜨림 (%.0f,%.0f)", d.x, d.y);
+}
 - (void)restore:(NSString *)why {
+    self.animGen++; self.slidHold = NO;
+    [PerchOverlay.shared hideAll:YES];
     if (!self.moved || !self.ncWin) return;
     [self setWindowOrigin:self.home];
-    self.moved = NO;
+    self.moved = NO; self.hiddenOff = NO;
     if (debugOn()) LOG(@"원래 자리로 (%@)", why);
 }
 // 배너가 갈 자리 (화면 왼쪽 위 기준 좌표). 메뉴 막대·Dock 은 피함
@@ -293,6 +422,7 @@ static NSImage *perch_icon(int corner, BOOL paused) {   // Corner 값: 0 오른�
 - (void)windowCreated {
     if (self.ncWin) { CFRelease(self.ncWin); self.ncWin = NULL; }   // 새 창 → 다시 찾음
     self.panelOpen = NO;
+    if (now_s() - self.clockAt > 1.0) { self.clockOpen = NO; self.stayHome = NO; }   // 패널을 닫고 한참 뒤 새 알림 → 평소대로 옮김
     self.fastUntil = now_s() + 0.6;
     self.createdAt = now_s();
     if (debugOn()) LOG(@"알림 센터 창 생김 → 0.6초 동안 촘촘히 봄");
@@ -320,6 +450,7 @@ static NSImage *perch_icon(int corner, BOOL paused) {   // Corner 값: 0 오른�
     if (!newBanner && count == 1 && self.bannerH > 0 && fabs(uni.size.height - self.bannerH) > 8) newBanner = YES;   // 마우스 올림은 4px 정도라 빼고
     if (count) self.bannerH = uni.size.height;
     if (newBanner) {
+        self.slidHold = NO;
         if (self.bannerEl) CFRelease(self.bannerEl);
         self.bannerEl = (AXUIElementRef)CFRetain(first);
         self.settledOnce = NO; self.learnedThis = NO; self.stableSince = 0;
@@ -332,20 +463,48 @@ static NSImage *perch_icon(int corner, BOOL paused) {   // Corner 값: 0 오른�
             others ? @" — " : @"", others ? [gOtherDesc componentsJoinedByString:@" | "] : @"");
         lastC = count; lastO = others;
     }
+    // 시계로 패널을 열었으면: 패널이 같은 창에 그려질 때 손쉬운 사용으로는 배너 하나처럼만 보일 때가 있어서(화면 밖에 치워 두면 더 그럼)
+    // 그걸 다시 가운데로 옮겼음 → 시계를 눌렀다는 것만으로 패널로 보고, 알림이 다 없어질 때까지 안 옮김
+    // 시계로 패널을 닫는 동안엔 패널 조각(344x256 같은 큰 묶음)이 배너 하나처럼 보여서 가운데로 옮겼음 → 닫힐 때까지 원래 자리
+    // 다시 들어오는 배너가 보이면(패널 조각 없이 보통 크기 배너 하나) 새 알림처럼 바로 가운데로 옮김.
+    // 0.8초 기다렸다 미끄러뜨리면 그동안 오른쪽(Dock 옆)에 보여서 왼쪽으로 튀어나온 것처럼 보였음
+    if (self.reshow && now_s() < self.closeUntil && newBanner && count == 1 && !others && uni.size.height <= 220) {
+        self.reshow = NO; self.stayHome = NO; self.closeUntil = 0;
+        if (debugOn()) LOG(@"패널 닫은 뒤 다시 들어오는 배너 → 바로 가운데로");
+    }
+    if (now_s() < self.closeUntil && (count || others)) { [self restore:@"시계로 닫는 중"]; return; }
+    if (now_s() >= self.closeUntil) self.reshow = NO;
+    if (self.clockOpen) {
+        if (!count && !others) self.clockOpen = NO;
+        else {
+            if (self.hiddenOff && now_s() - self.clockAt < 0.35) return;   // 치워 둔 사이 배너가 빠지고 패널이 그려짐
+            [self restore:@"시계로 연 패널"]; return;
+        }
+    }
     if (!count) {
         // 알림 센터 패널이 열린 채로 새 알림이 오면 목록이 잠깐 비었다가(배너 0개, 패널 버튼만) 새로 그려짐.
         // 그때 패널 표시를 풀어 버려서 새 알림을 가운데로 옮겼음 → 패널 것(버튼·글자)이 남아 있으면 패널 표시 유지
-        if (!others) self.panelOpen = NO;
+        if (!others) { self.panelOpen = NO; self.stayHome = NO; }
         self.settledOnce = NO; self.learnedThis = NO; self.stableSince = 0;
         if (self.bannerEl) { CFRelease(self.bannerEl); self.bannerEl = NULL; }
+        // 베타: 알림이 사라질 때 진짜 알림은 오른쪽으로 빠지는 중인데, 바로 원래 자리로 돌리면 그게 오른쪽에 보였음
+        // → Perch 카드는 Fade 로 지우고, 진짜 알림 창은 0.8초 더 화면 밖에 둔 뒤 돌림 (그새 창이 없어지면 돌릴 것도 없음)
+        if (overlayOn() && !others && self.moved && !self.clockOpen) {
+            if (self.emptySince <= 0) self.emptySince = now_s();
+            [PerchOverlay.shared hideAll:YES];
+            if (now_s() - self.emptySince < 0.8) return;
+        }
+        self.emptySince = 0;
         [self restore:@"배너 없음"]; return;
     }
+    self.emptySince = 0;
     // 알림 센터 패널(시계를 눌러 여는 전체 알림 목록)이 열려 있는지. 목록의 알림도 배너와 같은 모양이라,
     // 배너 바깥 글자·버튼(others)만 보면 목록이 다 그려지기 전 한순간 0 이 돼서 패널을 통째로 옮겨 버렸음 (오른쪽이 어색하게 잘려 보임).
     // → 배너가 4개 넘거나 세로로 400px 넘게 쌓였어도 패널로 보고, 한 번 패널로 보면 알림이 다 사라질 때까지 안 옮김
     // 메뉴바로 패널을 열 때 알림 3개 묶음 바로 아래 '위젯 편집' 버튼이 배너 근처(40px 안)라 others 로 안 잡혀서 배너 3개로 보고 옮겼음.
     // 진짜 배너는 많아야 2개(새 배너가 들어오며 옛 배너와 겹칠 때)라 3개부터 패널로 봄
-    if (others || count >= 3 || uni.size.height > 400) self.panelOpen = YES;
+    // 배너 하나는 높아도 170px 안팎. 그보다 훨씬 큰 한 덩어리(256px 등)는 패널 목록
+    if (others || count >= 3 || uni.size.height > 400 || (count == 1 && uni.size.height > 220)) self.panelOpen = YES;
     if (self.panelOpen) {                                     // 알림 센터 패널이 열려 있음 → 원래 자리에서 보이게
         if (self.moved || debugOn()) { static double last; if (now_s() - last > 2) { last = now_s(); LOG(@"알림 센터가 열려 있음 (배너 %d개, 다른 것 %d개) → 안 옮김", count, others); } }
         [self restore:@"알림 센터 열림"];
@@ -354,7 +513,20 @@ static NSImage *perch_icon(int corner, BOOL paused) {   // Corner 값: 0 오른�
     // 패널이 열린 채 새 알림이 오면 알림 센터 창이 새로 생기는데, 패널 버튼·글자는 60~110ms 뒤에야 그려짐.
     // 그 사이엔 배너 하나만 보여서 가운데로 옮겼다가, 패널이 보이면 되돌려서 갔다가 돌아오는 것처럼 보였음
     // → 창이 생기고 0.12초는 안 옮기고 패널이 그려지는지 먼저 봄 (새 배너는 그동안 아직 화면 오른쪽 밖에 있음)
-    if (!self.moved && now_s() - self.createdAt < 0.12) return;
+    // 패널을 닫으면 macOS 가 떠 있던 알림을 오른쪽에서 다시 띄우는데, 그걸 새 알림으로 보고 가운데로 옮겨서 오른쪽→가운데로 튀었음
+    // → 패널을 열었던 동안 떠 있던 알림은 다 사라질 때까지 원래 자리에 둠
+    // 패널이 열려 있는 동안엔 그대로 두고, 닫히고(닫는 클릭 0.8초 뒤, 그새 배너가 다시 들어와 멈춤) 남아 있으면 가운데로 미끄러뜨림
+    if (overlayOn()) { [self betaShow:cur uni:uni]; return; }
+    if (self.stayHome) {
+        if (self.clockOpen || now_s() < self.closeUntil) { [self restore:@"패널 열었던 알림"]; return; }
+        self.stayHome = NO;
+        CGRect t = [self targetFor:uni];                      // 실제 배너 자리 기준 (오른쪽 Dock 을 피해 평소와 조금 다를 수 있음)
+        [self slideBy:CGPointMake(t.origin.x - uni.origin.x, t.origin.y - uni.origin.y) from:cur.origin];
+        return;
+    }
+    if (self.slidHold) return;
+    // (0.1.7 에선 창이 생기고 0.12초 기다렸는데, 그동안 배너가 오른쪽에 보였다가 순간이동했음.
+    //  메뉴 막대 시계로 패널을 여는 건 이제 누르는 순간 알아채서(clockOpen) 안 기다림)
     // 배너는 오른쪽에서 미끄러져 들어와서, 지금 위치를 따라 옮기면 들어오는 동안 계속 따라가며 떨림(로그: 0.5초에 5번).
     // → 배너가 다 들어와 멈추는 자리(창 안에서의 x, 'relX')를 배워 두고, 처음부터 그 자리 기준으로 창을 한 번만 옮김
     // 마우스를 올리면 배너가 가운데 기준으로 조금 커져서(344→350) 왼쪽 끝 x 로 배우면 왔다 갔다 함 → 가운데 x 로 배우고, 폭은 가장 작은 것으로
@@ -423,6 +595,16 @@ static NSImage *perch_icon(int corner, BOOL paused) {   // Corner 값: 0 오른�
     self.mPause = [self add:m title:@"잠시 끄기" action:@selector(togglePause:) tag:0];
     self.mLogin = [self add:m title:@"로그인 시 자동 실행" action:@selector(toggleLogin:) tag:0];
     [self add:m title:@"테스트 알림 보내기" action:@selector(testNotification:) tag:0];
+    // 베타 하위 메뉴
+    NSMenu *bm = [NSMenu new]; bm.autoenablesItems = NO;
+    self.mBeta = [self add:bm title:@"Perch 가 직접 그린 알림 (Fade)" action:@selector(toggleBeta:) tag:0];
+    [bm addItem:NSMenuItem.separatorItem];
+    NSMenuItem *sh = [self add:bm title:@"알림 크기" action:nil tag:0]; sh.enabled = NO;
+    self.scaleItems = [NSMutableArray new];
+    for (NSNumber *pct in @[ @100, @125, @150, @175 ])
+        [self.scaleItems addObject:[self add:bm title:[NSString stringWithFormat:@"%@%%", pct] action:@selector(setScale:) tag:pct.integerValue]];
+    NSMenuItem *bItem = [[NSMenuItem alloc] initWithTitle:@"베타" action:nil keyEquivalent:@""];
+    bItem.submenu = bm; [m addItem:bItem];
     // 디버그 (테스트용) 하위 메뉴
     NSMenu *dm = [NSMenu new]; dm.autoenablesItems = NO;
     [self add:dm title:@"연속 알림 2개 (0.25초 간격)" action:@selector(testBurst:) tag:2];
@@ -448,6 +630,8 @@ static NSImage *perch_icon(int corner, BOOL paused) {   // Corner 값: 0 오른�
     for (NSMenuItem *it in self.cornerItems) it.state = it.tag == [d integerForKey:kCorner] ? NSControlStateValueOn : NSControlStateValueOff;
     self.mPause.state = [d boolForKey:kPaused] ? NSControlStateValueOn : NSControlStateValueOff;
     self.mDebug.state = [d boolForKey:kDebug] ? NSControlStateValueOn : NSControlStateValueOff;
+    self.mBeta.state = overlayOn() ? NSControlStateValueOn : NSControlStateValueOff;
+    for (NSMenuItem *it in self.scaleItems) { it.state = lround([d doubleForKey:@"overlayScale"] * 100) == it.tag ? NSControlStateValueOn : NSControlStateValueOff; it.enabled = overlayOn(); }
     self.mAutoUpdate.state = autoUpdateOn() ? NSControlStateValueOn : NSControlStateValueOff;
     self.mLogin.state = SMAppService.mainAppService.status == SMAppServiceStatusEnabled ? NSControlStateValueOn : NSControlStateValueOff;
 }
@@ -457,6 +641,16 @@ static NSImage *perch_icon(int corner, BOOL paused) {   // Corner 값: 0 오른�
 }
 - (void)setCorner:(NSMenuItem *)it { [NSUserDefaults.standardUserDefaults setInteger:it.tag forKey:kCorner]; [self restore:@"위치 바꿈"]; [self updateIcon]; }
 - (void)togglePause:(NSMenuItem *)it { NSUserDefaults *d = NSUserDefaults.standardUserDefaults; [d setBool:![d boolForKey:kPaused] forKey:kPaused]; [self updateIcon]; }
+- (void)toggleBeta:(NSMenuItem *)it {
+    NSUserDefaults *d = NSUserDefaults.standardUserDefaults; [d setBool:!overlayOn() forKey:@"overlayBeta"];
+    LOG(@"베타 직접 그린 알림 %@", overlayOn() ? @"켬" : @"끔");
+    [self restore:@"베타 바꿈"];
+}
+- (void)setScale:(NSMenuItem *)it {
+    double s = it.tag / 100.0;
+    [NSUserDefaults.standardUserDefaults setDouble:s forKey:@"overlayScale"];
+    PerchOverlay.shared.scale = s;
+}
 - (void)toggleDebug:(NSMenuItem *)it { NSUserDefaults *d = NSUserDefaults.standardUserDefaults; [d setBool:![d boolForKey:kDebug] forKey:kDebug]; }
 - (void)toggleLogin:(NSMenuItem *)it {
     SMAppService *svc = SMAppService.mainAppService; NSError *err = nil;

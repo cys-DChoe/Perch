@@ -12,7 +12,7 @@ APP="$WORK/Perch.app"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 xcrun clang -arch arm64 -arch x86_64 -fobjc-arc -O2 -mmacosx-version-min=15.0 \
   -framework Cocoa -framework ApplicationServices -framework ServiceManagement -framework Security \
-  -o "$APP/Contents/MacOS/Perch" src/main.m src/update.m
+  -o "$APP/Contents/MacOS/Perch" src/main.m src/update.m src/overlay.m
 cat > "$APP/Contents/Info.plist" <<PL
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
