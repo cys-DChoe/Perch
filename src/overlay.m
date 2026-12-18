@@ -35,7 +35,11 @@ static void walk(AXUIElementRef e, int depth, NSMutableArray *out) {
         NSString *app = @"";
         NSRange r = a.title.length ? [desc rangeOfString:[@" " stringByAppendingString:a.title]] : [desc rangeOfString:@", "];
         if (r.location != NSNotFound) app = [desc substringToIndex:r.location];
-        a.app = app;
+        // iPhone 에서 온 알림은 "카카오톡, 가은이, …" 처럼 쉼표로 나뉨 → 뒤 쉼표·공백 떼고, 그래도 쉼표가 있으면 첫 칸만
+        app = [app stringByTrimmingCharactersInSet:[NSCharacterSet characterSetWithCharactersInString:@", "]];
+        NSRange c = [app rangeOfString:@", "];
+        if (c.location != NSNotFound) app = [app substringToIndex:c.location];
+        a.app = app; a.desc = desc;
         if (!a.ident.length) a.ident = [NSString stringWithFormat:@"%@|%@|%@", app, a.title, a.body];
         [out addObject:a];
         return;
@@ -92,8 +96,25 @@ static NSURL *app_url(NSString *name, void (^later)(void)) {
     return nil;
 }
 
+// 알림의 앱 아이콘 주소. 설명에서 뗀 앱 이름이 틀릴 때가 있음 (제목이 앱 이름과 같거나, 앱 실행 파일 이름이 다른 경우
+// 예: Claude Duet 의 실행 이름은 Aibo) → 설명 앞부분·제목으로도 찾아 봄
+static NSURL *alert_app_url(PerchAlert *a, void (^later)(void)) {
+    NSMutableArray<NSString *> *names = [NSMutableArray new];
+    if (a.app.length) [names addObject:a.app];
+    NSString *d = a.desc ?: @"";
+    for (NSRunningApplication *r in NSWorkspace.sharedWorkspace.runningApplications) {   // 설명이 켜져 있는 앱 이름으로 시작
+        NSString *n = r.localizedName;
+        if (n.length >= 2 && r.bundleURL && ([d hasPrefix:[n stringByAppendingString:@" "]] || [d hasPrefix:[n stringByAppendingString:@","]])) return r.bundleURL;
+    }
+    if (a.title.length && ![names containsObject:a.title]) [names addObject:a.title];
+    NSURL *u = nil;
+    for (NSString *n in names) if ((u = app_url(n, later))) return u;
+    return nil;
+}
+
 // ───────────── 알림 창 ─────────────
-static const CGFloat kW = 344, kPad = 14, kIcon = 38, kGap = 10, kFont = 13, kRadius = 22;
+static const CGFloat kW = 344, kPad = 14, kIcon = 38, kGap = 10, kFont = 13, kBody = 12.5, kRadius = 22;
+static const NSInteger kLines = 3;
 
 @class AlertWin;
 @interface AlertView : NSView
@@ -108,6 +129,8 @@ static const CGFloat kW = 344, kPad = 14, kIcon = 38, kGap = 10, kFont = 13, kRa
 @property (strong) NSButton *closeB;
 @property BOOL hover, gone, closing;   // gone: 진짜 알림이 없어짐 (마우스가 올라가 있어서 남겨 둔 것)
 @property double scale;
+@property (strong) NSURL *iconURL;   // 한 번 찾은 앱 아이콘
+@property BOOL loggedMiss, hasIcon;
 - (CGFloat)heightFor:(double)s;
 @end
 
@@ -136,7 +159,7 @@ static const CGFloat kW = 344, kPad = 14, kIcon = 38, kGap = 10, kFont = 13, kRa
     // 진짜 알림 누르기 (앱이 열림). 진짜 알림이 이미 사라졌으면 앱만 엶
     BOOL ok = w.alert.el && AXUIElementPerformAction(w.alert.el, kAXPressAction) == kAXErrorSuccess;
     if (!ok) {
-        NSURL *u = app_url(w.alert.app, nil);
+        NSURL *u = alert_app_url(w.alert, nil) ?: w.iconURL;
         if (u) [NSWorkspace.sharedWorkspace openApplicationAtURL:u configuration:[NSWorkspaceOpenConfiguration configuration] completionHandler:nil];
     }
     [PerchOverlay.shared remove:w animated:YES];
@@ -149,12 +172,19 @@ static const CGFloat kW = 344, kPad = 14, kIcon = 38, kGap = 10, kFont = 13, kRa
 
 @implementation AlertWin
 - (CGFloat)heightFor:(double)s {
+    // 실제 라벨과 같은 셀로 재야 폭 차이로 줄이 잘리지 않음
     CGFloat textW = (kW - kPad * 2 - kIcon - kGap) * s;
-    NSDictionary *tb = @{ NSFontAttributeName: [NSFont systemFontOfSize:kFont * s weight:NSFontWeightSemibold] };
-    NSDictionary *bb = @{ NSFontAttributeName: [NSFont systemFontOfSize:kFont * s] };
-    CGFloat th = self.alert.title.length ? ceil([self.alert.title boundingRectWithSize:NSMakeSize(textW, 1000) options:NSStringDrawingUsesLineFragmentOrigin attributes:tb].size.height) : 0;
-    CGFloat lineH = ceil([@"가" sizeWithAttributes:bb].height);
-    CGFloat bh = self.alert.body.length ? MIN(ceil([self.alert.body boundingRectWithSize:NSMakeSize(textW, 1000) options:NSStringDrawingUsesLineFragmentOrigin attributes:bb].size.height), lineH * 4) : 0;
+    static NSTextField *mt, *mb;
+    if (!mt) { mt = [NSTextField labelWithString:@""]; mb = [NSTextField wrappingLabelWithString:@""]; }
+    NSFont *bf = [NSFont systemFontOfSize:kBody * s];
+    mt.font = [NSFont systemFontOfSize:kFont * s weight:NSFontWeightSemibold];
+    mb.font = bf;
+    mt.stringValue = self.alert.title ?: @"";
+    mb.stringValue = self.alert.body ?: @"";
+    CGFloat th = self.alert.title.length ? ceil([mt.cell cellSizeForBounds:NSMakeRect(0, 0, textW, 1000)].height) : 0;
+    CGFloat full = ceil([mb.cell cellSizeForBounds:NSMakeRect(0, 0, textW, 10000)].height);
+    CGFloat lh = ceil([[NSLayoutManager new] defaultLineHeightForFont:bf]);
+    CGFloat bh = self.alert.body.length ? MIN(full, lh * kLines + 2) : 0;
     CGFloat h = th + (th && bh ? 2 * s : 0) + bh;
     return MAX(kIcon * s, h) + kPad * 2 * s;
 }
@@ -183,7 +213,7 @@ static const CGFloat kW = 344, kPad = 14, kIcon = 38, kGap = 10, kFont = 13, kRa
         self.icon = [NSImageView new]; self.icon.imageScaling = NSImageScaleProportionallyUpOrDown;
         self.titleL = [NSTextField labelWithString:@""]; self.bodyL = [NSTextField wrappingLabelWithString:@""];
         self.titleL.lineBreakMode = NSLineBreakByTruncatingTail;
-        self.bodyL.maximumNumberOfLines = 4; self.bodyL.lineBreakMode = NSLineBreakByTruncatingTail;
+        self.bodyL.maximumNumberOfLines = kLines; self.bodyL.lineBreakMode = NSLineBreakByTruncatingTail;
         self.titleL.textColor = NSColor.labelColor; self.bodyL.textColor = NSColor.labelColor;
         for (NSView *v in @[ self.icon, self.titleL, self.bodyL ]) [root addSubview:v];
         // 닫기 (마우스를 올리면 보임) — 진짜 알림의 '닫기' 를 누름
@@ -193,13 +223,29 @@ static const CGFloat kW = 344, kPad = 14, kIcon = 38, kGap = 10, kFont = 13, kRa
         p.contentView = root; self.panel = p;
     }
     // 글자·아이콘·크기 맞춤
-    NSURL *u = app_url(self.alert.app, ^{ [self build:self.scale]; });
-    NSImage *img = u ? [NSWorkspace.sharedWorkspace iconForFile:u.path] : [NSImage imageWithSystemSymbolName:@"app.badge" accessibilityDescription:nil];
-    self.icon.image = img;
+    // 아이콘: 앱마다 한 번 찾아 저장해 두고(gIconFor), 이미 같은 아이콘이면 다시 안 그림.
+    // 같은 앱 알림이 와도 매번 다시 찾다가 못 찾으면 기본 아이콘으로 덮어씌워졌음
+    static NSMutableDictionary<NSString *, NSImage *> *gIconFor;   // 앱 이름 → 아이콘
+    if (!gIconFor) gIconFor = [NSMutableDictionary new];
+    NSString *key = self.alert.app.length ? self.alert.app : self.alert.title;
+    NSImage *img = self.iconURL ? nil : (key.length ? gIconFor[key] : nil);
+    if (!self.iconURL && !img) {
+        NSURL *u = alert_app_url(self.alert, ^{ [self build:self.scale]; });
+        if (u) {
+            self.iconURL = u;
+            img = [NSWorkspace.sharedWorkspace iconForFile:u.path];
+            if (key.length) gIconFor[key] = img;
+        } else if (!self.loggedMiss) {
+            self.loggedMiss = YES;
+            fprintf(stderr, "[overlay] 앱 아이콘 못 찾음: app=%s title=%s desc=%s\n", self.alert.app.UTF8String, self.alert.title.UTF8String, self.alert.desc.UTF8String);
+        }
+    }
+    if (img) { if (self.icon.image != img) self.icon.image = img; self.hasIcon = YES; }
+    else if (!self.hasIcon && !self.icon.image) self.icon.image = [NSImage imageWithSystemSymbolName:@"app.badge" accessibilityDescription:nil];
     self.titleL.stringValue = self.alert.title ?: @"";
     self.bodyL.stringValue = self.alert.body ?: @"";
     self.titleL.font = [NSFont systemFontOfSize:kFont * s weight:NSFontWeightSemibold];
-    self.bodyL.font = [NSFont systemFontOfSize:kFont * s];
+    self.bodyL.font = [NSFont systemFontOfSize:kBody * s];
     CGFloat textX = (kPad + kIcon + kGap) * s, textW = W - textX - kPad * s;
     NSRect fr = self.panel.frame; fr.size = NSMakeSize(W, H); [self.panel setFrame:fr display:NO];
     self.icon.frame = NSMakeRect(kPad * s, (H - kIcon * s) / 2, kIcon * s, kIcon * s);

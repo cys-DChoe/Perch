@@ -5,7 +5,7 @@
 #import <ApplicationServices/ApplicationServices.h>
 
 @interface PerchAlert : NSObject
-@property (copy) NSString *ident, *app, *title, *body;
+@property (copy) NSString *ident, *app, *title, *body, *desc;
 @property AXUIElementRef el;    // 진짜 알림 (손쉬운 사용). 들고 있는 동안 CFRetain
 @end
 
