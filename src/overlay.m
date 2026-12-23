@@ -21,6 +21,11 @@ static void read_texts(AXUIElementRef e, int depth, NSMutableDictionary *out) {
     for (CFIndex i = 0; i < CFArrayGetCount(kids); i++) read_texts(CFArrayGetValueAtIndex(kids, i), depth + 1, out);
     CFRelease(kids);
 }
+// iPhone 에서 넘어온 알림인지 (설명 끝이 ", iPhone에서 가져옴")
+static BOOL from_iphone(NSString *desc) {
+    NSRange r = [desc rangeOfString:@", " options:NSBackwardsSearch];
+    return r.location != NSNotFound && [[desc substringFromIndex:r.location] containsString:@"iPhone"] && desc.length - r.location < 40;
+}
 static void walk(AXUIElementRef e, int depth, NSMutableArray *out) {
     if (depth > 8) return;
     NSString *sub = ax_string(e, kAXSubroleAttribute);
@@ -39,6 +44,8 @@ static void walk(AXUIElementRef e, int depth, NSMutableArray *out) {
         app = [app stringByTrimmingCharactersInSet:[NSCharacterSet characterSetWithCharactersInString:@", "]];
         NSRange c = [app rangeOfString:@", "];
         if (c.location != NSNotFound) app = [app substringToIndex:c.location];
+        // iPhone 알림은 첫 칸이 늘 앱 이름 (제목이 앱 이름과 같으면 위에서 못 떼어 냄. 예: "PASS, …")
+        if (!app.length && from_iphone(desc)) app = [desc componentsSeparatedByString:@", "].firstObject;
         a.app = app; a.desc = desc;
         if (!a.ident.length) a.ident = [NSString stringWithFormat:@"%@|%@|%@", app, a.title, a.body];
         [out addObject:a];
@@ -74,6 +81,7 @@ static BOOL perform_named(AXUIElementRef el, NSArray<NSString *> *words) {
 // ───────────── 앱 아이콘 ─────────────
 // 알림에는 앱 이름만 있음 → 켜져 있는 앱에서 찾고, 없으면 Spotlight 로 앱을 찾음 (뒤에서, 한 번만)
 static NSMutableDictionary<NSString *, NSURL *> *gAppURL;
+static NSMutableSet<NSString *> *gAppMiss;   // 맥에 없는 것으로 확인된 앱 이름
 static NSURL *app_url(NSString *name, void (^later)(void)) {
     if (!name.length) return nil;
     if (!gAppURL) gAppURL = [NSMutableDictionary new];
@@ -90,7 +98,13 @@ static NSURL *app_url(NSString *name, void (^later)(void)) {
         @try { [t launch]; } @catch (NSException *e) { return; }
         NSData *d = [p.fileHandleForReading readDataToEndOfFile];
         NSString *first = [[[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding] componentsSeparatedByString:@"\n"].firstObject;
-        if (!first.length) return;
+        if (!first.length) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (!gAppMiss) gAppMiss = [NSMutableSet new];
+                [gAppMiss addObject:name]; if (later) later();
+            });
+            return;
+        }
         dispatch_async(dispatch_get_main_queue(), ^{ gAppURL[name] = [NSURL fileURLWithPath:first]; if (later) later(); });
     });
     return nil;
@@ -109,6 +123,89 @@ static NSURL *alert_app_url(PerchAlert *a, void (^later)(void)) {
     if (a.title.length && ![names containsObject:a.title]) [names addObject:a.title];
     NSURL *u = nil;
     for (NSString *n in names) if ((u = app_url(n, later))) return u;
+    return nil;
+}
+
+// 앱 아이콘. macOS 안쪽 앱은 아이콘 파일이 없어서 빈 격자 그림이 나오는 것이 있음 (예: 소프트웨어 업데이트) → 시스템 설정 아이콘으로
+static NSImage *app_icon(NSURL *u) {
+    NSString *path = u.path;
+    if ([path hasPrefix:@"/System/Library/"]) {
+        NSBundle *b = [NSBundle bundleWithURL:u];
+        NSString *f = [b objectForInfoDictionaryKey:@"CFBundleIconFile"];
+        BOOL has = [b pathForResource:@"Assets" ofType:@"car"] != nil ||
+                   (f.length && [b pathForResource:f.stringByDeletingPathExtension ofType:@"icns"] != nil);
+        NSURL *set = has ? nil : [NSWorkspace.sharedWorkspace URLForApplicationWithBundleIdentifier:@"com.apple.systempreferences"];
+        if (set) path = set.path;
+    }
+    return [NSWorkspace.sharedWorkspace iconForFile:path];
+}
+
+// 앱 이름이 없는 알림 = macOS 가 직접 띄운 것 → 디스크 알림은 외장 디스크 그림, 나머지는 시스템 설정 아이콘
+static NSImage *system_icon(NSString *title) {
+    NSBundle *b = [NSBundle bundleWithPath:@"/System/Library/Frameworks/DiskArbitration.framework"];
+    if ([title hasPrefix:@"디스크"] || [title hasPrefix:@"Disk "] ||
+        [title isEqualToString:[b localizedStringForKey:@"Disk Not Ejected Properly" value:nil table:nil]]) {
+        NSImage *d = [[NSImage alloc] initWithContentsOfFile:@"/System/Library/Extensions/IOStorageFamily.kext/Contents/Resources/External.icns"];
+        if (d) return d;
+    }
+    NSURL *set = [NSWorkspace.sharedWorkspace URLForApplicationWithBundleIdentifier:@"com.apple.systempreferences"];
+    return set ? [NSWorkspace.sharedWorkspace iconForFile:set.path] : nil;
+}
+
+// ───────────── iPhone 앱 아이콘 (App Store) ─────────────
+// iPhone 에서 넘어온 알림의 앱은 맥에 없을 수 있음 → App Store 에서 앱 이름으로 찾아 한 번 받아 두고 계속 씀.
+// 밖으로 보내는 것은 앱 이름과 나라 코드뿐 (제목·내용은 안 보냄)
+static NSMutableDictionary<NSString *, NSImage *> *gIconFor;   // 앱 이름 → 아이콘
+static NSMutableDictionary<NSString *, NSDate *> *gStoreTried;  // 앱 이름 → 마지막으로 물어본 때
+static NSURL *store_file(NSString *name) {
+    NSURL *c = [NSFileManager.defaultManager URLsForDirectory:NSCachesDirectory inDomains:NSUserDomainMask].firstObject;
+    NSURL *dir = [c URLByAppendingPathComponent:@"com.perch.app/icons" isDirectory:YES];
+    [NSFileManager.defaultManager createDirectoryAtURL:dir withIntermediateDirectories:YES attributes:nil error:nil];
+    return [dir URLByAppendingPathComponent:[name stringByReplacingOccurrencesOfString:@"/" withString:@"_"]];
+}
+// App Store 그림은 꽉 찬 네모 → 맥 아이콘처럼 여백을 두고 둥글게
+static NSImage *store_image(NSData *d) {
+    NSImage *src = d.length ? [[NSImage alloc] initWithData:d] : nil;
+    if (!src.isValid) return nil;
+    return [NSImage imageWithSize:NSMakeSize(128, 128) flipped:NO drawingHandler:^BOOL(NSRect r) {
+        NSRect in = NSInsetRect(r, r.size.width * 0.098, r.size.height * 0.098);
+        [[NSBezierPath bezierPathWithRoundedRect:in xRadius:in.size.width * 0.225 yRadius:in.size.width * 0.225] addClip];
+        [src drawInRect:in fromRect:NSZeroRect operation:NSCompositingOperationSourceOver fraction:1];
+        return YES;
+    }];
+}
+static NSImage *store_icon(NSString *name, void (^later)(void)) {
+    if (!name.length) return nil;
+    NSImage *saved = store_image([NSData dataWithContentsOfURL:store_file(name)]);
+    if (saved) return saved;
+    if (!gStoreTried) gStoreTried = [NSMutableDictionary new];
+    if (gStoreTried[name] && -gStoreTried[name].timeIntervalSinceNow < 600) return nil;   // 못 받았으면 10분 뒤 알림부터 다시
+    gStoreTried[name] = NSDate.date;
+    NSURLComponents *q = [NSURLComponents componentsWithString:@"https://itunes.apple.com/search"];
+    q.queryItems = @[ [NSURLQueryItem queryItemWithName:@"term" value:name],
+                      [NSURLQueryItem queryItemWithName:@"country" value:NSLocale.currentLocale.countryCode ?: @"KR"],
+                      [NSURLQueryItem queryItemWithName:@"entity" value:@"software"],
+                      [NSURLQueryItem queryItemWithName:@"limit" value:@"5"] ];
+    [[NSURLSession.sharedSession dataTaskWithURL:q.URL completionHandler:^(NSData *d, NSURLResponse *resp, NSError *e) {
+        NSDictionary *j = d ? [NSJSONSerialization JSONObjectWithData:d options:0 error:nil] : nil;
+        NSArray *rs = [j isKindOfClass:NSDictionary.class] && [j[@"results"] isKindOfClass:NSArray.class] ? j[@"results"] : @[];
+        NSDictionary *pick = nil;
+        for (NSDictionary *r in rs)   // 이름이 든 앱을 먼저, 없으면 첫 번째
+            if ([r[@"trackName"] isKindOfClass:NSString.class] && [r[@"trackName"] localizedCaseInsensitiveContainsString:name]) { pick = r; break; }
+        if (!pick) pick = rs.firstObject;
+        NSString *art = pick[@"artworkUrl512"] ?: pick[@"artworkUrl100"];
+        NSURL *au = [art isKindOfClass:NSString.class] ? [NSURL URLWithString:art] : nil;
+        if (![au.scheme isEqualToString:@"https"]) {
+            fprintf(stderr, "[overlay] App Store 에서 아이콘 못 찾음: %s (%s)\n", name.UTF8String, e ? e.localizedDescription.UTF8String : "결과 없음");
+            return;
+        }
+        [[NSURLSession.sharedSession dataTaskWithURL:au completionHandler:^(NSData *img, NSURLResponse *r2, NSError *e2) {
+            if (!store_image(img)) { fprintf(stderr, "[overlay] App Store 아이콘 못 받음: %s\n", name.UTF8String); return; }
+            [img writeToURL:store_file(name) atomically:YES];
+            fprintf(stderr, "[overlay] App Store 아이콘 받음: %s → %s\n", name.UTF8String, [pick[@"trackName"] description].UTF8String);
+            dispatch_async(dispatch_get_main_queue(), ^{ if (later) later(); });
+        }] resume];
+    }] resume];
     return nil;
 }
 
@@ -157,7 +254,10 @@ static const NSInteger kLines = 3;
 - (void)mouseUp:(NSEvent *)e {
     AlertWin *w = self.owner;
     // 진짜 알림 누르기 (앱이 열림). 진짜 알림이 이미 사라졌으면 앱만 엶
-    BOOL ok = w.alert.el && AXUIElementPerformAction(w.alert.el, kAXPressAction) == kAXErrorSuccess;
+    AXError err = w.alert.el ? AXUIElementPerformAction(w.alert.el, kAXPressAction) : kAXErrorInvalidUIElement;
+    // 답이 늦은 것(CannotComplete)은 이미 눌렸을 수 있음 → 앱을 또 열면 앱이 두 번 켜져서 엉뚱한 데스크탑으로 갈 수 있음
+    BOOL ok = err == kAXErrorSuccess || err == kAXErrorCannotComplete;
+    fprintf(stderr, "[overlay] 알림 누름: app=%s 결과=%d%s\n", w.alert.app.UTF8String ?: "", (int)err, ok ? "" : " → 앱만 엶");
     if (!ok) {
         NSURL *u = alert_app_url(w.alert, nil) ?: w.iconURL;
         if (u) [NSWorkspace.sharedWorkspace openApplicationAtURL:u configuration:[NSWorkspaceOpenConfiguration configuration] completionHandler:nil];
@@ -183,8 +283,10 @@ static const NSInteger kLines = 3;
     mb.stringValue = self.alert.body ?: @"";
     CGFloat th = self.alert.title.length ? ceil([mt.cell cellSizeForBounds:NSMakeRect(0, 0, textW, 1000)].height) : 0;
     CGFloat full = ceil([mb.cell cellSizeForBounds:NSMakeRect(0, 0, textW, 10000)].height);
-    CGFloat lh = ceil([[NSLayoutManager new] defaultLineHeightForFont:bf]);
-    CGFloat bh = self.alert.body.length ? MIN(full, lh * kLines + 2) : 0;
+    // 최대 높이는 한글로 채운 kLines 줄을 직접 재서 정함 (글꼴 기본 줄 높이는 영문 기준이라 한글 셋째 줄이 안 들어갔음)
+    mb.stringValue = [@"" stringByPaddingToLength:kLines * 2 - 1 withString:@"가\n" startingAtIndex:0];
+    CGFloat most = ceil([mb.cell cellSizeForBounds:NSMakeRect(0, 0, textW, 10000)].height);
+    CGFloat bh = self.alert.body.length ? MIN(full, most) : 0;
     CGFloat h = th + (th && bh ? 2 * s : 0) + bh;
     return MAX(kIcon * s, h) + kPad * 2 * s;
 }
@@ -213,7 +315,9 @@ static const NSInteger kLines = 3;
         self.icon = [NSImageView new]; self.icon.imageScaling = NSImageScaleProportionallyUpOrDown;
         self.titleL = [NSTextField labelWithString:@""]; self.bodyL = [NSTextField wrappingLabelWithString:@""];
         self.titleL.lineBreakMode = NSLineBreakByTruncatingTail;
-        self.bodyL.maximumNumberOfLines = kLines; self.bodyL.lineBreakMode = NSLineBreakByTruncatingTail;
+        // TruncatingTail 을 주면 여러 줄 라벨도 한 줄로 잘림 → 줄은 낱말에서 바꾸고 마지막 줄 끝만 … 로
+        self.bodyL.maximumNumberOfLines = kLines; self.bodyL.lineBreakMode = NSLineBreakByWordWrapping;
+        self.bodyL.cell.truncatesLastVisibleLine = YES;
         self.titleL.textColor = NSColor.labelColor; self.bodyL.textColor = NSColor.labelColor;
         for (NSView *v in @[ self.icon, self.titleL, self.bodyL ]) [root addSubview:v];
         // 닫기 (마우스를 올리면 보임) — 진짜 알림의 '닫기' 를 누름
@@ -225,7 +329,6 @@ static const NSInteger kLines = 3;
     // 글자·아이콘·크기 맞춤
     // 아이콘: 앱마다 한 번 찾아 저장해 두고(gIconFor), 이미 같은 아이콘이면 다시 안 그림.
     // 같은 앱 알림이 와도 매번 다시 찾다가 못 찾으면 기본 아이콘으로 덮어씌워졌음
-    static NSMutableDictionary<NSString *, NSImage *> *gIconFor;   // 앱 이름 → 아이콘
     if (!gIconFor) gIconFor = [NSMutableDictionary new];
     NSString *key = self.alert.app.length ? self.alert.app : self.alert.title;
     NSImage *img = self.iconURL ? nil : (key.length ? gIconFor[key] : nil);
@@ -233,15 +336,19 @@ static const NSInteger kLines = 3;
         NSURL *u = alert_app_url(self.alert, ^{ [self build:self.scale]; });
         if (u) {
             self.iconURL = u;
-            img = [NSWorkspace.sharedWorkspace iconForFile:u.path];
+            img = app_icon(u);
             if (key.length) gIconFor[key] = img;
+        } else if ([gAppMiss containsObject:self.alert.app ?: @""] && from_iphone(self.alert.desc ?: @"") &&
+                   (img = store_icon(self.alert.app, ^{ [self build:self.scale]; }))) {
+            gIconFor[key] = img;
         } else if (!self.loggedMiss) {
             self.loggedMiss = YES;
-            fprintf(stderr, "[overlay] 앱 아이콘 못 찾음: app=%s title=%s desc=%s\n", self.alert.app.UTF8String, self.alert.title.UTF8String, self.alert.desc.UTF8String);
+            fprintf(stderr, "[overlay] 앱 아이콘 못 찾음: app=%s\n", self.alert.app.UTF8String ?: "");   // 알림 내용은 기록에 안 남김
         }
     }
     if (img) { if (self.icon.image != img) self.icon.image = img; self.hasIcon = YES; }
-    else if (!self.hasIcon && !self.icon.image) self.icon.image = [NSImage imageWithSystemSymbolName:@"app.badge" accessibilityDescription:nil];
+    else if (!self.hasIcon && !self.icon.image && !self.alert.app.length) self.icon.image = system_icon(self.alert.title);   // 앱을 찾으면 그걸로 바뀜
+    if (!self.icon.image) self.icon.image = [NSImage imageWithSystemSymbolName:@"app.badge" accessibilityDescription:nil];
     self.titleL.stringValue = self.alert.title ?: @"";
     self.bodyL.stringValue = self.alert.body ?: @"";
     self.titleL.font = [NSFont systemFontOfSize:kFont * s weight:NSFontWeightSemibold];

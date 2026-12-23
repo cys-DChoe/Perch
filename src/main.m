@@ -49,7 +49,7 @@ static BOOL ax_frame(AXUIElementRef e, CGRect *r) {
 // 배너 안쪽은 안 봄. 배너 바깥의 버튼·글자는 others 로 따로 모았다가, 배너 근처(마우스를 올리면 생기는 닫기 버튼 등)가 아닌 것만 셈.
 // 알림 센터를 열면(시계 누름) "알림 센터" 제목, 앱 이름, 간략히 보기 버튼 등이 배너와 떨어진 곳에 생김 → 그땐 옮기면 안 됨
 static NSMutableArray<NSString *> *gOtherDesc;           // debug: 배너 바깥에서 센 것들
-typedef struct { CGRect uni; int count; CGRect ban[16]; AXUIElementRef el; CGRect oth[32]; int nOth; BOOL panelMark; } Scan;   // el: 첫 배너 (retain 됨)
+typedef struct { CGRect uni; int count; CGRect ban[16]; AXUIElementRef el; CGRect oth[32]; int nOth; BOOL panelMark, looseTitle; } Scan;   // el: 첫 배너 (retain 됨)
 static void add_banner(Scan *sc, CGRect r, AXUIElementRef el) {
     if (r.size.width <= 0 || r.size.height <= 0) return;
     CGPoint c = CGPointMake(CGRectGetMidX(r), CGRectGetMidY(r));
@@ -73,7 +73,8 @@ static BOOL banner_of_title(AXUIElementRef title, CGRect *out, AXUIElementRef *o
 }
 static void scan(AXUIElementRef e, int depth, Scan *sc) {
     if (depth > 8) return;
-    if (ax_str_is(e, kAXSubroleAttribute, @"AXNotificationCenterBanner")) {
+    // 디스크 추출 경고처럼 안 사라지는 알림은 하위 역할이 Alert (사라지는 건 Banner)
+    if (ax_str_is(e, kAXSubroleAttribute, @"AXNotificationCenterBanner") || ax_str_is(e, kAXSubroleAttribute, @"AXNotificationCenterAlert")) {
         CGRect r; if (ax_frame(e, &r)) add_banner(sc, r, e);
         return;
     }
@@ -84,6 +85,7 @@ static void scan(AXUIElementRef e, int depth, Scan *sc) {
             CGRect r;
             AXUIElementRef bel = NULL;
             if (banner_of_title(e, &r, &bel)) { add_banner(sc, r, bel); CFRelease(bel); return; }
+            sc->looseTitle = YES;                             // 알림 제목은 있는데 배너 크기 묶음을 못 찾음 (다시 그려지는 중)
         }
         if (sc->nOth < 32) sc->oth[sc->nOth++] = fr;
         // 패널에만 있는 것: '알림 센터' 제목, '위젯 편집' 버튼, '모두 지우기' 버튼
@@ -108,11 +110,12 @@ static int far_others(Scan *sc) {
     return n;
 }
 // first: 첫 배너 (부르는 쪽이 CFRelease). 같은 배너인지 보는 데 씀
+static BOOL gLooseTitle;  // 배너로는 못 셌지만 알림 제목 글자가 남아 있었음 = 알림이 아직 있음
 static BOOL gPanelMark;   // 마지막으로 훑은 창에 패널 표시(제목·위젯 편집·모두 지우기)가 있었음
 static void find_banners(AXUIElementRef e, int depth, CGRect *uni, int *count, int *others, AXUIElementRef *first) {
     Scan sc; memset(&sc, 0, sizeof sc);
     scan(e, depth, &sc);
-    *uni = sc.uni; *count = sc.count; *others = far_others(&sc); gPanelMark = sc.panelMark;
+    *uni = sc.uni; *count = sc.count; *others = far_others(&sc); gPanelMark = sc.panelMark; gLooseTitle = sc.looseTitle;
     if (first) *first = sc.el; else if (sc.el) CFRelease(sc.el);
 }
 
@@ -205,12 +208,21 @@ static NSImage *perch_icon(int corner, BOOL paused) {   // Corner 값: 0 오른�
     // (알아차리는 건 패널 글자·버튼이 손쉬운 사용에 잡힌 뒤라 늦음) → 시계를 누르는 순간 미리 원래 자리로 돌림
     [NSEvent addGlobalMonitorForEventsMatchingMask:NSEventMaskLeftMouseDown handler:^(NSEvent *e) { [self menuBarClicked:e]; }];
     [self findClock];
+    [self screensChanged:nil];
     [NSWorkspace.sharedWorkspace.notificationCenter addObserver:self selector:@selector(appsChanged:) name:NSWorkspaceDidLaunchApplicationNotification object:nil];
     [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(screensChanged:) name:NSApplicationDidChangeScreenParametersNotification object:nil];
     [NSWorkspace.sharedWorkspace.notificationCenter addObserver:self selector:@selector(appsChanged:) name:NSWorkspaceDidTerminateApplicationNotification object:nil];
 }
 // 해상도·모니터가 바뀌면 알림 센터 창 크기도 바뀜 → 옮겨 둔 걸 되돌리고 새로 찾음 (자리 계산은 매번 지금 화면 크기로 함)
 - (void)screensChanged:(NSNotification *)n {
+    // USB 를 꽂고 뺄 때 등은 크기·배치가 그대로인데도 이 알림이 옴 → 되돌리면 떠 있던 진짜 알림이 오른쪽에 잠깐 보였음
+    static NSString *lastLayout;
+    NSMutableString *layout = [NSMutableString new];
+    for (NSScreen *s in NSScreen.screens) [layout appendFormat:@"%@ ", NSStringFromRect(s.frame)];
+    BOOL same = lastLayout && [layout isEqualToString:lastLayout];
+    lastLayout = layout;
+    if (same && n) { if (debugOn()) LOG(@"화면 바뀜 알림이 왔지만 크기·배치는 그대로 → 그대로 둠"); [self findClock]; return; }
+    if (!n) return;                                           // 켤 때: 지금 배치만 기억
     NSRect f = NSScreen.screens.firstObject.frame;
     LOG(@"화면 바뀜 → %.0fx%.0f, 알림 센터 창 다시 찾음", f.size.width, f.size.height);
     [self restore:@"화면 바뀜"];
@@ -330,6 +342,8 @@ static BOOL clock_at(CGPoint p, CGRect *out) {
                 self.ncWin = (AXUIElementRef)CFRetain(w);
                 // 옮겨 둔 채 '창 생김' 알림이 늦게 와서 다시 찾은 거면 지금 자리는 옮긴 자리 → 원래 자리를 덮어쓰지 않음
                 // (덮어썼더니 원래 자리가 가운데로 기억돼서, 시계로 연 패널이 가운데로 열렸음)
+                // 창을 놓쳤다가 다시 찾았는데 우리가 치워 둔 자리면 아직 옮겨 둔 상태 (그 자리를 원래 자리로 기억하지 않음)
+                if (!self.moved && overlayOn() && fabs(r.origin.x - (self.home.x + NSWidth(NSScreen.screens.firstObject.frame) + 100)) < 2) self.moved = YES;
                 if (!self.moved) self.home = r.origin;
                 self.createdAt = now_s();                 // 창이 생겼다는 알림보다 먼저 찾을 때도 있음 → 여기서도 첫 이동을 늦춤
                 LOG(@"알림 센터 창 찾음: (%.0f,%.0f %.0fx%.0f)", r.origin.x, r.origin.y, r.size.width, r.size.height);
@@ -444,7 +458,7 @@ static BOOL clock_at(CGPoint p, CGRect *out) {
     if (paused || c == CornerTopRight || !AXIsProcessTrusted()) { [self restore:@"꺼짐"]; return; }
     if (![self findWindow]) return;
     CGRect cur;
-    if (!ax_frame(self.ncWin, &cur)) { LOG(@"알림 센터 창을 못 읽음 → 다시 찾음"); [self forget]; return; }
+    if (!ax_frame(self.ncWin, &cur)) { LOG(@"알림 센터 창을 못 읽음 → 다시 찾음"); [PerchOverlay.shared hideAll:YES]; [self forget]; return; }
     CGRect uni = CGRectZero; int count = 0, others = 0; AXUIElementRef first = NULL;
     gOtherDesc = debugOn() ? [NSMutableArray new] : nil;
     find_banners(self.ncWin, 0, &uni, &count, &others, &first);
@@ -485,6 +499,9 @@ static BOOL clock_at(CGPoint p, CGRect *out) {
             [self restore:@"시계로 연 패널"]; return;
         }
     }
+    // 다른 알림이 사라지며 다시 그려지는 동안 남은 알림(안 사라지는 것)이 배너로 안 잡힐 때가 있음.
+    // 그걸 '배너 없음' 으로 보고 원래 자리로 돌려서 진짜 알림이 오른쪽에 보였음 → 제목 글자가 남아 있으면 그대로 둠
+    if (!count && gLooseTitle && !gPanelMark && overlayOn() && self.moved) { self.emptySince = 0; return; }
     if (!count) {
         // 알림 센터 패널이 열린 채로 새 알림이 오면 목록이 잠깐 비었다가(배너 0개, 패널 버튼만) 새로 그려짐.
         // 그때 패널 표시를 풀어 버려서 새 알림을 가운데로 옮겼음 → 패널 것(버튼·글자)이 남아 있으면 패널 표시 유지
