@@ -141,6 +141,30 @@ static NSImage *app_icon(NSURL *u) {
 }
 
 // 앱 이름이 없는 알림 = macOS 가 직접 띄운 것 → 디스크 알림은 외장 디스크 그림, 나머지는 시스템 설정 아이콘
+// '로그인 항목' 처럼 앱이 아니라 macOS 가 직접 보내는 알림의 이름인지.
+// 이런 알림은 앱 대신 아래 폴더의 묶음으로 등록돼 있음 (이름은 언어별로 InfoPlist 에). 처음 한 번만 읽음
+static BOOL is_system_sender(NSString *name) {
+    static NSSet<NSString *> *names; static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSMutableSet *all = [NSMutableSet new];
+        NSString *dir = @"/System/Library/UserNotifications/Bundles";
+        NSFileManager *fm = NSFileManager.defaultManager;
+        void (^add)(id) = ^(id d) {
+            if (![d isKindOfClass:NSDictionary.class]) return;
+            for (NSString *k in @[ @"CFBundleDisplayName", @"CFBundleName" ]) { id v = d[k]; if ([v isKindOfClass:NSString.class] && [v length]) [all addObject:v]; }
+        };
+        for (NSString *f in [fm contentsOfDirectoryAtPath:dir error:nil]) {
+            NSString *c = [[dir stringByAppendingPathComponent:f] stringByAppendingPathComponent:@"Contents"], *res = [c stringByAppendingPathComponent:@"Resources"];
+            add([NSDictionary dictionaryWithContentsOfFile:[c stringByAppendingPathComponent:@"Info.plist"]]);
+            NSDictionary *t = [NSDictionary dictionaryWithContentsOfFile:[res stringByAppendingPathComponent:@"InfoPlist.loctable"]];
+            for (NSString *lang in t) add(t[lang]);
+            for (NSString *l in [fm contentsOfDirectoryAtPath:res error:nil])
+                if ([l hasSuffix:@".lproj"]) add([NSDictionary dictionaryWithContentsOfFile:[[res stringByAppendingPathComponent:l] stringByAppendingPathComponent:@"InfoPlist.strings"]]);
+        }
+        names = all;
+    });
+    return name.length && [names containsObject:name];
+}
 static NSImage *system_icon(NSString *title) {
     NSBundle *b = [NSBundle bundleWithPath:@"/System/Library/Frameworks/DiskArbitration.framework"];
     if ([title hasPrefix:@"디스크"] || [title hasPrefix:@"Disk "] ||
@@ -341,13 +365,13 @@ static const NSInteger kLines = 3;
         } else if ([gAppMiss containsObject:self.alert.app ?: @""] && from_iphone(self.alert.desc ?: @"") &&
                    (img = store_icon(self.alert.app, ^{ [self build:self.scale]; }))) {
             gIconFor[key] = img;
-        } else if (!self.loggedMiss) {
+        } else if (!self.loggedMiss && !(is_system_sender(self.alert.app) && !from_iphone(self.alert.desc ?: @""))) {
             self.loggedMiss = YES;
             fprintf(stderr, "[overlay] 앱 아이콘 못 찾음: app=%s\n", self.alert.app.UTF8String ?: "");   // 알림 내용은 기록에 안 남김
         }
     }
     if (img) { if (self.icon.image != img) self.icon.image = img; self.hasIcon = YES; }
-    else if (!self.hasIcon && !self.icon.image && !self.alert.app.length) self.icon.image = system_icon(self.alert.title);   // 앱을 찾으면 그걸로 바뀜
+    else if (!self.hasIcon && !self.icon.image && (!self.alert.app.length || (is_system_sender(self.alert.app) && !from_iphone(self.alert.desc ?: @"")))) self.icon.image = system_icon(self.alert.title);   // 앱을 찾으면 그걸로 바뀜
     if (!self.icon.image) self.icon.image = [NSImage imageWithSystemSymbolName:@"app.badge" accessibilityDescription:nil];
     self.titleL.stringValue = self.alert.title ?: @"";
     self.bodyL.stringValue = self.alert.body ?: @"";
@@ -370,7 +394,9 @@ static const NSInteger kLines = 3;
 @end
 
 @implementation PerchOverlay
-+ (instancetype)shared { static PerchOverlay *o; static dispatch_once_t once; dispatch_once(&once, ^{ o = [PerchOverlay new]; o.wins = [NSMutableArray new]; o.scale = 1.25; }); return o; }
++ (instancetype)shared { static PerchOverlay *o; static dispatch_once_t once; dispatch_once(&once, ^{ o = [PerchOverlay new]; o.wins = [NSMutableArray new]; o.scale = 1.25;
+    // macOS 알림 이름 목록을 미리 읽어 둠 (0.1초쯤)
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ is_system_sender(@"-"); }); }); return o; }
 - (NSSize)sizeForOne { return NSMakeSize(kW * self.scale, 80 * self.scale); }
 - (BOOL)hovering { for (AlertWin *w in self.wins) if (w.hover) return YES; return NO; }
 - (void)sync:(NSArray<PerchAlert *> *)alerts at:(CGPoint)origin rightAligned:(BOOL)right bottomUp:(BOOL)up {
